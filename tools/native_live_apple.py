@@ -14,8 +14,8 @@ from native_runtime import RAM
 
 
 class PairWriter(Writer):
-    def __init__(self,stock,image,report, time_us, identifier):
-        super().__init__(stock,image,report)
+    def __init__(self,stock,image,report, time_us, identifier, *, guest=None):
+        super().__init__(stock,image,report,guest=guest)
         self.entries = report['features']['live_capture_trial']['apple_descriptor_writers']
         self.marker = RAM + 0x2c000
         self.guest.u.mem_write(self.marker,struct.pack('<I',time_us)+identifier)
@@ -28,9 +28,9 @@ class PairWriter(Writer):
         return self.guest.call(int(self.entries[kind],16),(3,5,self.scratch,self.marker))
 
 
-def export_pair(stock,image,report,photo,clip,directory,timestamp,frame_index):
+def export_pair(stock,image,report,photo,clip,directory,timestamp,frame_index,*,guest=None):
     directory.mkdir()
-    writer = PairWriter(stock,image,report,0xffffffff,bytes(36))
+    writer = PairWriter(stock,image,report,0xffffffff,bytes(36),guest=guest)
     reference = hashlib.sha1(uuid.UUID('64ab75cc-60aa-4807-81b9-76e98903bf51').bytes)
     writer.output_fds = (5,6)
     job = writer.marker-20

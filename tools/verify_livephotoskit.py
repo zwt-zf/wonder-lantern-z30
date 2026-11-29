@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path, PureWindowsPath
+from fractions import Fraction
 
 from playwright.sync_api import sync_playwright
 
@@ -31,18 +32,25 @@ def play(browser, sdk, jpeg, movie):
             const events = [];
             let lastError = null;
             const finished = new Promise(resolve => {
+                let timer = setTimeout(() => resolve('load timeout'), 20000);
                 for (const type of ['photoload', 'videoload', 'canplay', 'ended', 'error']) {
                     p.addEventListener(type, event => {
                         events.push(type);
                         if (type === 'canplay') {
+                            clearTimeout(timer);
+                            const duration = Number.isFinite(p.duration) ? p.duration : 12;
+                            timer = setTimeout(() => resolve('playback timeout'),
+                                               Math.min(45000, 12000 + duration * 2000));
                             p.playbackStyle = LivePhotosKit.PlaybackStyle.FULL;
                             p.play();
                         }
                         if (type === 'error') lastError = String(event.detail?.error);
-                        if (type === 'error' || type === 'ended') resolve(type);
+                        if (type === 'error' || type === 'ended') {
+                            clearTimeout(timer);
+                            resolve(type);
+                        }
                     });
                 }
-                setTimeout(() => resolve('timeout'), 15000);
             });
             p.proactivelyLoadsVideo = true;
             p.photoSrc = '/image.jpg';
@@ -56,28 +64,40 @@ def play(browser, sdk, jpeg, movie):
         page.close()
 
 
+def exported_pairs(history, media_report):
+    if media_report:
+        report = json.loads(media_report.read_text(encoding='utf-8'))
+        for cover in report['covers']:
+            pair = media_report.parent/f"frame-{cover['frame']}"/'iPhone'
+            yield pair/'Z30.jpg', pair/'Z30.mov', float(Fraction(cover['timestamp']))
+        return
+    capture = json.loads(history.read_text(encoding='utf-8'))
+    defaults = [take['default_export'] for take in capture['takes'] if 'default_export' in take]
+    for selection in [*defaults, *capture['selections'], *capture.get('cold_boot_selections', [])]:
+        paths = [history.parent.joinpath(*PureWindowsPath(p).parts[1:]) for p in selection['files']]
+        movies = [p for p in paths if p.suffix.upper() == '.MOV']
+        if movies:
+            movie, = movies
+            yield movie.with_suffix('.JPG'), movie, selection['seconds']
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--history', type=Path, required=True)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument('--history', type=Path)
+    inputs.add_argument('--media-report', type=Path, help='Verification JSON from verify_live_card_media.py')
     parser.add_argument('--sdk', type=Path, required=True, help="Apple's livephotoskit.js")
     parser.add_argument('--browser', type=Path, help='Installed Chromium-based browser executable')
     parser.add_argument('--report', type=Path, required=True)
     args = parser.parse_args()
-    capture = json.loads(args.history.read_text(encoding='utf-8'))
     sdk = args.sdk.read_bytes()
     results = []
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=args.browser, args=['--autoplay-policy=no-user-gesture-required'])
         version = browser.version
-        defaults=[t['default_export'] for t in capture['takes'] if 'default_export' in t]
-        for selection in [*defaults, *capture['selections'], *capture.get('cold_boot_selections', [])]:
-            paths = [args.history.parent.joinpath(*PureWindowsPath(p).parts[1:]) for p in selection['files']]
-            movies = [p for p in paths if p.suffix.upper() == '.MOV']
-            if not movies:
-                continue
-            movie, = movies
-            result = play(browser, sdk, movie.with_suffix('.JPG'), movie)
-            result.update(movie=movie.name, expected=selection['seconds'])
+        for jpeg, movie, seconds in exported_pairs(args.history, args.media_report):
+            result = play(browser, sdk, jpeg, movie)
+            result.update(movie=movie.name, expected=seconds)
             results.append(result)
         browser.close()
     passed = bool(results) and all(r['outcome']=='ended' and r.get('photoTime') is not None

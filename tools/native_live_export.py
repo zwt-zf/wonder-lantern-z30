@@ -69,8 +69,8 @@ class Writer:
         return self.guest.call(self.entry, (3,4,5,self.scratch),limit=limit)
 
 
-def export_huawei(stock, image, report, photo, clip, output):
-    writer = Writer(stock, image, report)
+def export_huawei(stock, image, report, photo, clip, output, *, guest=None):
+    writer = Writer(stock, image, report, guest=guest)
     # The owning simulation publishes its entire staging directory only
     # after the native writer, modelled destination close and validation pass.
     with photo.open('rb') as jpeg, clip.open('rb') as movie, output.open('xb') as destination:
