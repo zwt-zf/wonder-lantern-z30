@@ -248,7 +248,6 @@ def cold_edit(stock,image,report,state,media,destination,name,record,running,exp
         guest.u.mem_write(state+worker.TASK,bytes(running.guest.u.mem_read(state+worker.TASK,worker.CONFIG-worker.TASK)))
         guest.u.mem_write(state+worker.READY,struct.pack('<I',1))
         card.output_fds=(5,6)
-        card.scratch=state+cap.LINK_GUI_BUFFER
         card.read_limit=card.write_limit=4096
         card.transfers=0
         card.failure_at=card.close_failure=None
@@ -296,7 +295,13 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
         return int.from_bytes(guest.u.mem_read(state+worker.ARM,4),'little')
     start_mode = 0 if cold else 2
     def open_editor():
-        guest.call(int(editor['action'],16),limit=25_000_000+256*media.movie.stat().st_size)
+        previous = card.scratch
+        live = report['features']['live_capture_trial']
+        card.scratch=state+live.get('link_gui_buffer_offset',cap.LINK_STATE+40)
+        try:
+            guest.call(int(editor['action'],16),limit=25_000_000+256*media.movie.stat().st_size)
+        finally:
+            card.scratch=previous
     if cold:
         name,record = cold
         for fault in ('missing','truncated','checksum','replaced JPEG','replaced MP4'):
@@ -390,45 +395,77 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
         if armed()!=3 or preview[-1]!=MOVIE.key:
             raise ValueError('Returning to the original photo could not reopen its movie')
 
-    cover = CardItem(108,'NIKON',12,'DSC_',0)
-    card.add_items([(cover,io.BytesIO())])
     times,previews = read_clip(media.movie)
+    def save_checked(cover,index):
+        card.add_items([(cover,io.BytesIO())])
+        jpeg = io.BytesIO()
+        def decode(ordinal):
+            with av.open(str(media.movie)) as stream:
+                frame = next(f for i,f in enumerate(stream.decode(video=0),1) if i==ordinal)
+                frame.to_image().save(jpeg,format='JPEG',quality=95)
+        job = player.save(MOVIE.key,cover.key,ordinal=index+1,next_ordinal=len(times),decode_frame=decode)
+        if job['status'] or job['record'][1:]!=(cover.key,MOVIE.key) or armed()!=start_mode:
+            raise ValueError(f'Cover save failed to restore red-button shooting: {job}, {armed()}')
+        service.write_cover(cover.card_path,jpeg.getvalue())
+        names = [e[2] for e in card.card_events if e[0]=='rename']
+        expected_exts={'android':['.JPG'],'iphone':['.MOV','.JPG'],'both':['.JPG','.MOV','.JPG']}
+        if [PureWindowsPath(n).suffix for n in names]!=expected_exts[expected_format]:
+            raise ValueError(f'Cover edit did not publish the selected {expected_format} format: {names}')
+        paths = []
+        for name in names:
+            path = destination.joinpath('reselected',*PureWindowsPath(name).parts[1:])
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_bytes(card.outputs[name].getvalue())
+            paths.append(path)
+        formats=[]
+        if expected_format in ('android','both'):
+            android=paths[0]
+            check_android(android.read_bytes(),jpeg.getvalue(),media.movie.read_bytes(),'huawei')
+            if match_camera_cover(android,previews)!=index:
+                raise ValueError('The Android cover does not show the selected frame')
+            formats.append('Android')
+        if expected_format in ('iphone','both'):
+            mov,jpg=paths[-2:]
+            verify_pair(jpg,mov,times[index])
+            if match_camera_cover(jpg,previews)!=index or media_fingerprint(mov)!=media_fingerprint(media.movie):
+                raise ValueError('Reselection changed the source movie or exported the wrong cover')
+            formats.append('iPhone')
+        return jpeg.getvalue(),paths,formats
+
+    cover = CardItem(108,'NIKON',12,'DSC_',0)
     index = 31
-    jpeg = io.BytesIO()
-    def decode(ordinal):
-        with av.open(str(media.movie)) as stream:
-            frame = next(f for i,f in enumerate(stream.decode(video=0),1) if i==ordinal)
-            frame.to_image().save(jpeg,format='JPEG',quality=95)
-    job = player.save(MOVIE.key,cover.key,ordinal=index+1,next_ordinal=len(times),decode_frame=decode)
-    if job['status'] or job['record'][1:]!=(cover.key,MOVIE.key) or armed()!=start_mode:
-        raise ValueError(f'Cover save failed to restore red-button shooting: {job}, {armed()}')
-    service.write_cover(cover.card_path,jpeg.getvalue())
-    names = [e[2] for e in card.card_events if e[0]=='rename']
-    expected_exts={'android':['.JPG'],'iphone':['.MOV','.JPG'],'both':['.JPG','.MOV','.JPG']}
-    if [PureWindowsPath(n).suffix for n in names]!=expected_exts[expected_format]:
-        raise ValueError(f'Cover edit did not publish the selected {expected_format} format: {names}')
-    paths = []
-    for name in names:
-        path = destination.joinpath('reselected',*PureWindowsPath(name).parts[1:])
-        path.parent.mkdir(parents=True,exist_ok=True)
-        path.write_bytes(card.outputs[name].getvalue())
-        paths.append(path)
-    formats=[]
-    if expected_format in ('android','both'):
-        android=paths[0]
-        check_android(android.read_bytes(),jpeg.getvalue(),media.movie.read_bytes(),'huawei')
-        if match_camera_cover(android,previews)!=index:
-            raise ValueError('The Android cover does not show the selected frame')
-        formats.append('Android')
-    if expected_format in ('iphone','both'):
-        mov,jpg=paths[-2:]
-        verify_pair(jpg,mov,times[index])
-        if match_camera_cover(jpg,previews)!=index or media_fingerprint(mov)!=media_fingerprint(media.movie):
-            raise ValueError('Reselection changed the source movie or exported the wrong cover')
-        formats.append('iPhone')
+    jpeg,paths,formats = save_checked(cover,index)
+    # Re-enter through the newly saved DCF photo, including after a cold
+    # lookup. The original shutter history never contains this JPEG key.
+    reopened = None
+    if report['features']['live_capture_trial'].get('edited_cover_link'):
+        edited_link = f'A:\\DCIM\\R{cover.key>>5:07X}.WLL'
+        if edited_link not in card.outputs:
+            raise ValueError('The newly saved cover has no playback association')
+        previous_refreshes=len(preview)
+        Context.set(guest,selected,cover.key)
+        open_editor()
+        expected_packed = 256+['android','iphone','both'].index(expected_format)
+        if (preview[previous_refreshes:]!=[MOVIE.key] or armed()!=3 or
+                int.from_bytes(guest.u.mem_read(state+cap.EDIT_PREF,4),'little')!=expected_packed):
+            raise ValueError('The newly saved cover could not reopen its own movie and format')
+        second = CardItem(108,'NIKON',13,'DSC_',0)
+        second_index=5
+        _,second_paths,_ = save_checked(second,second_index)
+        second_link=f'A:\\DCIM\\R{second.key>>5:07X}.WLL'
+        if second_link not in card.outputs:
+            raise ValueError('The second edit did not create a link for its own cover')
+        reopened = dict(selected_frame=second_index,seconds=float(times[second_index]),
+                        files=[p.relative_to(destination).as_posix() for p in second_paths])
+        for key,name,data in [('photo',cover.card_path,jpeg),
+                              ('link',edited_link,card.outputs[edited_link].getvalue())]:
+            path = destination.joinpath('reselected',*PureWindowsPath(name).parts[1:])
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_bytes(data)
+            reopened[key]=path.relative_to(destination).as_posix()
     if cold:
         return dict(selected_frame=index,frames=len(times),complete_audio_and_video=True,
-                    restored_off=True,formats=formats,
+                    restored_off=True,formats=formats,reopened_cover=reopened,
                     rejected=['missing record','short record','bad checksum','replaced JPEG','replaced MP4'])
     # Exercise the ordinary entry immediately after the edit. The scheduler
     # receives a fresh capture request in this same firmware state.
@@ -451,5 +488,5 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
                 frames=len(times), complete_audio_and_video=True, repeat_shooting_restored=True,
                 next_capture_queued=True, rejected_playback_returned_to_retouch=True,
                 cancelled_without_writing=cancelled,
-                capture_queued_after_cancel=bool(cancelled),
+                capture_queued_after_cancel=bool(cancelled),reopened_cover=reopened,
                 files=[p.relative_to(destination).as_posix() for p in paths])

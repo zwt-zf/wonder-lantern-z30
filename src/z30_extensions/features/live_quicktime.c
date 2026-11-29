@@ -594,7 +594,11 @@ int live_publish_pair(const struct config *cfg,U selection,U generation,U frame_
  * may read it. Neither shares descriptors or scratch space with the other. */
 struct link_record { U magic,photo,clip,format; B id[36]; U checksum; };
 struct link_lane { U busy,mount; int fd[2]; };
-struct link_book { U selection,take; struct link_lane writer,reader; };
+struct link_stamp { U selection,take; };
+struct link_book { struct link_stamp shutter,edit; struct link_lane writer,reader; };
+struct link_source { U frame,take,epoch,watch,mark; };
+static const struct link_source shutter_link={WL_SHUTTER_FRAME,WL_TAKE,WL_TAKE_EPOCH,WL_SHUTTER_AUTO,WL_SHUTTER_MARK};
+static const struct link_source edit_link={WL_FRAME_SAVE,WL_PLAY_TAKE,WL_PLAY_EPOCH,WL_AUTO,WL_PAIR_MARK};
 _Static_assert(sizeof(struct link_book)==WL_LINK_GUI_BUFFER-WL_LINK_STATE,"link state");
 static volatile U *field(B *s,U offset) { return (volatile U *)(s+offset); }
 static U link_checksum(const struct link_record *r) {
@@ -626,38 +630,42 @@ static int link_digest(struct link_lane *l,volatile U *epoch,const struct link_r
     return link_close(l,epoch) && *epoch==l->mount;
 }
 static void link_name(char *name,U photo) {output_name(name,photo,"WLL"); name[8]='R';}
-static int published_link(B *s,const struct link_record *r,U sel,U gen,U mount) {
-    volatile U *frame=field(s,WL_SHUTTER_FRAME), *take=field(s,WL_TAKE),
-               *watch=field(s,WL_SHUTTER_AUTO), *mark=field(s,WL_SHUTTER_MARK);
+static int published_link(B *s,const struct link_source *source,const struct link_record *r,U sel,U gen,U mount) {
+    volatile U *frame=field(s,source->frame), *take=field(s,source->take),
+               *watch=field(s,source->watch), *mark=field(s,source->mark);
     barrier();
     U kind=r->format&~0x100u;
     return sel && gen && !((sel|gen)&1) && kind<=2 && take[0]==gen && take[1]==r->clip &&
            take[2]==r->format && frame[0]==sel && frame[1]==r->photo && frame[2]==r->clip &&
            watch[0]==sel && watch[1]==gen && watch[14]==sel && watch[17]==r->photo &&
            (kind==1 || watch[15]==sel) && (kind==0 || (mark[3]==sel && mark[4]==gen)) &&
-           *field(s,WL_TAKE_EPOCH)==mount && *field(s,WL_CARD_EPOCH)==mount;
+           *field(s,source->epoch)==mount && *field(s,WL_CARD_EPOCH)==mount;
 }
-int live_store_link(B *s) {
-    if(!s) return 0;
-    struct link_book *book=(void *)(s+WL_LINK_STATE);
-    volatile U *frame=field(s,WL_SHUTTER_FRAME), *take=field(s,WL_TAKE), *epoch=field(s,WL_CARD_EPOCH);
+static int store_link(B *s,const struct link_source *source,struct link_stamp *stamp,struct link_lane *l) {
+    volatile U *frame=field(s,source->frame), *take=field(s,source->take), *epoch=field(s,WL_CARD_EPOCH);
     U sel=frame[0],gen=take[0],mount=*epoch;
-    if(book->selection==sel && book->take==gen) return 0;
+    if(stamp->selection==sel && stamp->take==gen) return 0;
     struct link_record r={FOUR('W','L','L','1'),frame[1],frame[2],take[2],{0},0};
-    struct link_lane *l=&book->writer;
-    if(!published_link(s,&r,sel,gen,mount) || !link_begin(l,epoch)) return 0;
+    if(!published_link(s,source,&r,sel,gen,mount) || !link_begin(l,epoch)) return 0;
     struct marker m;
     char name[21]; link_name(name,r.photo);
     int ok=0;
-    if(l->mount==mount && link_digest(l,epoch,&r,s+WL_WORKSPACE,&m) && published_link(s,&r,sel,gen,mount)) {
+    if(l->mount==mount && link_digest(l,epoch,&r,s+WL_WORKSPACE,&m) && published_link(s,source,&r,sel,gen,mount)) {
         memcpy(r.id,m.id,sizeof r.id); r.checksum=link_checksum(&r);
         l->fd[0]=OPEN(name,0x101,0);
         memcpy(s+WL_WORKSPACE,&r,sizeof r);
         ok=l->fd[0]>=0 && *epoch==mount && transfer(WRITE,l->fd[0],s+WL_WORKSPACE,sizeof r);
     }
     if(!link_end(l,epoch) || !ok) return 0;
-    book->selection=sel; book->take=gen;
+    stamp->selection=sel; stamp->take=gen;
     return 1;
+}
+int live_store_link(B *s) {
+    if(!s) return 0;
+    struct link_book *book=(void *)(s+WL_LINK_STATE);
+    int shutter=store_link(s,&shutter_link,&book->shutter,&book->writer);
+    int edit=store_link(s,&edit_link,&book->edit,&book->writer);
+    return shutter || edit;
 }
 U live_read_link(B *s,U photo,U *pref) {
     if(!s || !pref || !photo || (photo&15)) return 0;

@@ -55,7 +55,8 @@ def install(plan):
         if links:
             from . import live_capture as cap
             for name in ('TAKE','TAKE_EPOCH','CARD_EPOCH','SHUTTER_FRAME','SHUTTER_MARK',
-                         'SHUTTER_AUTO','WORKSPACE','LINK_STATE','LINK_GUI_BUFFER'):
+                         'SHUTTER_AUTO','FRAME_SAVE','PAIR_MARK','PLAY_TAKE','PLAY_EPOCH',
+                         'AUTO','WORKSPACE','LINK_STATE','LINK_GUI_BUFFER'):
                 definitions += f'\n#define WL_{name} {getattr(cap,name)}'
         (directory/'live_atoms.h').write_text(definitions,encoding='ascii')
         (directory/'layout.ld').write_text(

@@ -41,7 +41,7 @@ APPLE_OWNER = WORKSPACE + live_card_export.WORK_SIZE
 # Separate GUI and worker file ownership. The GUI verifies source bytes
 # while the export task may be using its own 4 KiB transfer buffer.
 LINK_STATE = APPLE_OWNER + 36
-LINK_GUI_BUFFER = LINK_STATE + 40
+LINK_GUI_BUFFER = LINK_STATE + 48
 SITE = 0x101E339C
 EXPECTED = bytes.fromhex('6168faf7b0f8aa68')
 CONSTRUCTOR = 0x101DD502
@@ -235,7 +235,7 @@ def finish(plan, f, extension, identifiers):
         live = plan.features['live_capture_trial']
         live.pop('repeat_row')
         live.pop('one_shot_consumed_on')
-        live.update(version=27, red_button=True, menu_rows=['Off','Android','iPhone','Both'],
-                    persistent_link=True,
+        live.update(version=28, red_button=True, menu_rows=['Off','Android','iPhone','Both'],
+                    persistent_link=True, edited_cover_link=True, link_gui_buffer_offset=LINK_GUI_BUFFER,
                     cover_cancel_inputs=['playback button','shutter half-press'],
                     stop='owned native movie command after the automatic shutter and a 1 s tail')

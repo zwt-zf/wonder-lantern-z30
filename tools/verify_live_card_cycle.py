@@ -2,7 +2,7 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import struct
 import sys
@@ -19,6 +19,8 @@ def main():
     parser.add_argument('--seed-card', type=Path, required=True,
                         help='Read NIKON001.DSC from the existing FAT partition at sector 2048')
     parser.add_argument('--output-dir', type=Path, required=True, help='New directory for both boots and the test card')
+    parser.add_argument('--edited-cover', action='store_true',
+                        help='Start cold playback at the replacement JPEG saved by the frame-selection simulation')
     args = parser.parse_args()
     take = json.loads(args.worker.read_text())['completed']
     root = args.worker.parent
@@ -56,10 +58,11 @@ def main():
 
     path = lambda name: 'A:\\'+name.replace('/','\\')
     common = ['--qemu-root',str(args.qemu_root),'--sd-image',str(card),'--image',str(args.image),
-              '--report',str(args.image.with_suffix('.json')),'--playback-file',path(photo),
+              '--report',str(args.image.with_suffix('.json')),
               '--prepare-playback-card','--index-playback-card']
     with patch.object(display_session,'command',writable_card):
-        run_guest([*common,'--publication-reference',str(args.worker),'--output-dir',str(dest/'first-boot')])
+        run_guest([*common,'--playback-file',path(photo),'--publication-reference',str(args.worker),
+                   '--output-dir',str(dest/'first-boot')])
     # Both the worker and the emulator have exited. Read the physical image
     # independently before starting a new process with empty capture history.
     hashes = {}
@@ -71,11 +74,24 @@ def main():
     listed = subprocess.check_output(['mdir','-a','-b','-i',drive,'::/DCIM'],text=True).splitlines()
     if {n.removeprefix('::/') for n in listed if not n.endswith('/')} != set(expected):
         raise ValueError(f'Unexpected publications or temporary files in DCIM: {listed}')
+    preview_photo=photo
+    if args.edited_cover:
+        edited=take['cover_edit']['reopened_cover']
+        for role in ('photo','link'):
+            source=PurePosixPath(edited[role])
+            relative=source.relative_to('reselected')
+            if '..' in relative.parts or relative.parts[0]!='DCIM':
+                raise ValueError('Unexpected edited file location')
+            if role=='photo':
+                preview_photo=relative.as_posix()
+                if relative.parent!=PurePosixPath(photo).parent:
+                    subprocess.run(['mmd','-i',drive,'::/'+relative.parent.as_posix()],check=True)
+            subprocess.run(['mcopy','-i',drive,str(root/source),'::/'+relative.as_posix()],check=True)
     pref = take['before_jpeg_write']['take'][2]
-    run_guest([*common,'--photo-editor','--editor-from-card','--editor-packed-format',str(pref),
+    run_guest([*common,'--playback-file',path(preview_photo),'--photo-editor','--editor-from-card','--editor-packed-format',str(pref),
                '--editor-retry-movie',path(movie),'--editor-exit-inputs','--output-dir',str(dest/'second-boot')])
     editor = json.loads((dest/'second-boot/editor-from-card.json').read_text())
-    result = dict(format=take['writer_check']['format'],persisted_sha256=hashes,
+    result = dict(format=take['writer_check']['format'],persisted_sha256=hashes,preview_photo=preview_photo,
                   fresh_history=editor['take_before'],recovered_movie=editor['card_lookup_movie'],
                   recovered_format=editor['packed_format'],display_requested=True)
     if 'movie_display_rejected' in editor:
