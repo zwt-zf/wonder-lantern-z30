@@ -115,7 +115,11 @@ def worker_edits(image, fn, body_contacts):
             movs r0,#4;{call(w.SLEEP)}subs r5,#1;bne contact_wait;
             movs r0,#0;pop {{r5,r6,r7,pc}};
             contact_seen:movs r0,#1;pop {{r5,r6,r7,pc}};"""
-        released = 'ldrb r0,[r4,#37];cmp r0,#0;bne uncertain;'
+        # The recorder can signal completion, then hand the slot to another
+        # operation while our worker sleeps. Leave that operation's mode alone.
+        released = f'''ldrb r0,[r4,#37];cmp r0,#0;bne uncertain;
+            movs r0,#0x45;{call(w.SLOT)}cmp r0,#0;beq restore_mode;
+            {constant('r1',fn['live_end']|1)}cmp r0,r1;bne idle;restore_mode:'''
         for entry, site, resume, prefix, primary in (
             (fn['live_keys']+128,0x101e338c,0x101e3396,'ldr r2,[r5];adds r0,r6,#4;ldr r1,[r4];',True),
             (fn['live_event']+160,0x101e3486,0x101e3490,'adds r0,r5,#4;ldr r1,[r4];mov r2,r1;',False),

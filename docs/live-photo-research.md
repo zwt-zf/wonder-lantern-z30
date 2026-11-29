@@ -2,6 +2,20 @@
 
 目标是在 Z30 C 1.20 照片档按一次红色录像键，自动拍摄短视频和封面。格式菜单提供关闭、iPhone、Android 和双格式。在照片预览的润饰菜单中更换封面时，保留完整视频。各机型的相册识别和导入方式需分别验证。
 
+### 第 27 版 · 录像中断和再次拍摄
+
+在指令模拟中，让录像提前结束，再让另一项录像操作接手。第 26 版的旧任务醒来后仍发出切回拍照档的请求。第 27 版在恢复拍照档前重新查询原厂录像服务。当另一项操作已接手时，旧任务退出，保留当前录像档，也没有发出停止录像、快门或实况导出请求。录像提前结束但服务空闲时，仍能恢复拍照档。
+
+测试执行原厂开录函数实际登记的完成回调，由模拟环境投递通知。分别覆盖正常结束、无关通知、快门前提前结束和停录报错。另在一次开机中先让开录超时，按住并松开红键，再让录像服务就绪，第二次按红键。第一次触发零次快门和导出，第二次成功。三种格式设置分别跑过拍摄和换封面，媒体由模拟环境提供。这个实验没有确定此前真机 USB 操作后回放失效的原因。
+
+复测时将下列最后一条命令中的 `both` 同时替换为 `android` 或 `iphone`，分别保存报告。每次拍摄测试使用一个新目录。
+
+```powershell
+New-Item -Type Directory -Force output/Z30-Live-v27 | Out-Null
+.\.venv\Scripts\wonder-lantern-z30.exe live-photo --source Z_30_0120.bin --output output/Z30-Live-v27/LiveTrial.BIN
+.\.venv\Scripts\python tools/verify_live_button_worker.py Z_30_0120.bin output/Z30-Live-v27/LiveTrial.BIN --format both --sample-dir build/research/live-recorder-v27/both
+```
+
 ### 第 26 版 · 换封面时保留原照片的格式
 
 第 25 版在同一次开机中重选封面时，会误用当前菜单的输出格式。例如拍摄 Android 实况后改选 iPhone，再编辑原照片，曾只导出 iPhone 的 JPG 和 MOV。第 26 版从拍摄记录中读取原格式。重启后从卡上读取关联记录的路径也使用原格式。

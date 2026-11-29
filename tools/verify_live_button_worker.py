@@ -43,13 +43,33 @@ def verify(stock, build, fixture, sample_dir=None, output_format="both", next_fo
     from z30_extensions.features import live_capture as cap
     publishing = fixture.get('card_publish',False)
     state = RAM + report['features']['live_capture_trial']['state_offset'] if publishing else RAM
+    scanner = Context(stock,bytes(image))
+    def scanner_state(cpu,address,size,data):
+        cpu.reg_write(UC_ARM_REG_R0,state)
+        cpu.reg_write(UC_ARM_REG_PC,cpu.reg_read(UC_ARM_REG_LR))
+    scanner.u.hook_add(UC_HOOK_CODE, scanner_state, begin=functions['live_state'],end=functions['live_state'])
     if contacts:
         ctx.map(0xc1f87bfc,4)
-        scanner = Context(stock,bytes(image))
-        def scanner_state(cpu,address,size,data):
-            cpu.reg_write(UC_ARM_REG_R0,state)
-            cpu.reg_write(UC_ARM_REG_PC,cpu.reg_read(UC_ARM_REG_LR))
-        scanner.u.hook_add(UC_HOOK_CODE, scanner_state, begin=functions['live_state'],end=functions['live_state'])
+
+    def notify_recorder(event,status):
+        # Run the callback registered by the stock start routine. The worker
+        # is asleep on the other CPU, so only the shared result is copied back.
+        callback = body['owner']
+        if callback != (functions['live_end'] | 1):
+            raise ValueError('Recorder delivered a notification without its registered callback')
+        payload = RAM+0xef400
+        scanner.u.mem_write(payload,bytes([status]))
+        previous = get(state+worker.END)
+        scanner.u.mem_write(state+worker.END,struct.pack('<I',previous))
+        scanner.call(callback,(event,payload))
+        observed, = struct.unpack('<I',scanner.u.mem_read(state+worker.END,4))
+        expected = status+1 if event==0x04100045 else previous
+        if observed!=expected:
+            raise ValueError('Unexpected terminal status from the registered callback')
+        put(state+worker.END,observed)
+        body['notifications'].append((event,status,observed))
+        if event==0x04100045:
+            body['owner']=0
 
     if publishing:
         from live_button_card import ShutterSensor, MOVIE, PHOTO, recorder_key, select_format
@@ -163,9 +183,12 @@ def verify(stock, build, fixture, sample_dir=None, output_format="both", next_fo
                     body['still_requests'] += 1
                     if media is not None:
                         media.shutter()
-            if commands[-1:] == [5] and body['complete_stop']:
-                put(state+worker.END,1)
-                body['owner'] = 0
+            if publishing and arg==500 and label in ('early_end','recorder_replaced','unrelated_notice'):
+                notify_recorder(0x04100044 if label=='unrelated_notice' else 0x04100045,3)
+                if label=='recorder_replaced':
+                    body['owner']=0x10060001
+            if commands[-1:] == [5] and body['complete_stop'] and not get(state+worker.END):
+                notify_recorder(0x04100045,3 if label=='stop_error' else 0)
             if publishing and arg==1000:
                 if label=='early_close' and media is not None:
                     from live_button_card import close_before_stop
@@ -191,15 +214,12 @@ def verify(stock, build, fixture, sample_dir=None, output_format="both", next_fo
                   ('g2_records',False,True)] if contacts else [('photo_rejected',True,True)])
     if publishing:
         cases.extend([('card_changed',True,True),('movie_changed',True,True),('early_close',True,True),
+                      ('early_end',True,True),('stop_error',True,True),('unrelated_notice',True,True),
+                      ('recorder_replaced',True,True),
                       ('already_video',False,False),('remote_control',False,False),
                       ('another_recording',False,False)])
     for label,started,ended in cases:
         media = None
-        if sample_dir is not None and label in ('completed','early_close'):
-            from simulate_live_capture import VirtualCamera, media_fingerprint
-            shot_dir=sample_dir/'early-close' if label=='early_close' else sample_dir
-            shot_dir.mkdir(parents=True,exist_ok=False)
-            media = VirtualCamera(shot_dir)
         commands.clear()
         selectors.clear()
         initial_owner = 0x10060001 if label=='another_recording' else 0
@@ -208,7 +228,8 @@ def verify(stock, build, fixture, sample_dir=None, output_format="both", next_fo
                     complete_start=started,complete_stop=ended,
                     still_owner=int(label=='photo_busy'),still_reply=0x1d if label=='photo_rejected' else 0,
                     still_requests=0,scan_pending=False,edges=[],stalled=label=='scan_timeout',
-                    lose_release=label=='release_timeout',g2=int(label=='g2_records'),wakes=0,posted=0)
+                    lose_release=label=='release_timeout',g2=int(label=='g2_records'),wakes=0,posted=0,
+                    notifications=[])
         if contacts:
             put(0xc1f87bfc,worker.HALF if label=='physical_half' else 8)
         u.mem_write(0xc18a6fe8,bytes(12))
@@ -225,15 +246,42 @@ def verify(stock, build, fixture, sample_dir=None, output_format="both", next_fo
             put(state+worker.TASK+48,3)
         put(state+worker.ARM,2 if publishing else 1)
         put(state+worker.READY,1)
+        posts_before = 0
         if publishing:
             from live_button_card import scan_body_key
+            if label=='completed':
+                body['complete_start']=False
+                scan_body_key(ctx,0,0,worker.MOVIE,0)
+                ctx.call(functions['live_worker'],(1,))
+                scan_body_key(ctx,0,0,worker.MOVIE,worker.MOVIE)
+                scan_body_key(ctx,0,0,0,worker.MOVIE)
+                if (commands!=[4] or selectors!=[1,0] or body['posted']!=1
+                        or body['owner'] or body['edges'] or body['still_requests'] or body['wakes']
+                        or get(state+worker.RESULT)!=0x20 or get(state+worker.ACTIVE)
+                        or get(state+worker.READY)!=1 or get(state+cap.TAKE)
+                        or any(u.mem_read(state+cap.SHUTTER_FRAME,12))):
+                    raise ValueError('Rejected start changed the capture, card or recorder state')
+                results['retry_after_rejection']=dict(first_start_result=0x20,
+                    first_selector_requests=selectors.copy(),first_card_wakes=body['wakes'])
+                posts_before=body['posted']
+                commands.clear()
+                selectors.clear()
+                # The modeled media service becomes ready in photo Live View.
+                # Keep the same worker, owner slot, settings and capture history.
+                u.mem_write(0xc18a6fea,b'\x02')
+                body['complete_start']=True
             edge = scan_body_key(ctx,0,0,worker.MOVIE,0)
             if label in ('already_video','remote_control','another_recording') and edge!=(worker.MOVIE,0,worker.MOVIE,worker.MOVIE,0):
                 raise ValueError('Red button input did not reach the stock switch record')
         else:
             ctx.call(functions['live_event'],(state,0,0,worker.MOVIE))
-        if (body['posted'] if publishing else get(state+worker.MANUAL))!=1 or get(state+worker.ACTIVE)!=1:
+        if (body['posted'] if publishing else get(state+worker.MANUAL))!=posts_before+1 or get(state+worker.ACTIVE)!=1:
             raise ValueError('Input did not post work')
+        if sample_dir is not None and label in ('completed','early_close'):
+            from simulate_live_capture import VirtualCamera, media_fingerprint
+            shot_dir=sample_dir/'early-close' if label=='early_close' else sample_dir
+            shot_dir.mkdir(parents=True,exist_ok=False)
+            media = VirtualCamera(shot_dir)
         ctx.call(functions['live_worker'],(1,))
         if label in ('g2_records','already_video','remote_control','another_recording'):
             if (commands or selectors or body['still_requests'] or get(state+worker.ACTIVE)
@@ -241,18 +289,21 @@ def verify(stock, build, fixture, sample_dir=None, output_format="both", next_fo
                 raise ValueError(f'{label}: Live capture interfered with the camera controls')
             results[label] = dict(stock_movie_requests=[],selector_requests=[],modeled_still_requests=0)
             continue
-        expected_commands = [4,5] if started else [4]
-        uncertain = (started and not ended) or label == 'release_timeout'
-        if (commands != expected_commands or selectors != ([1] if uncertain else [1,0]) or
+        interrupted = label in ('early_end','recorder_replaced')
+        expected_commands = [4,5] if started and not interrupted else [4]
+        uncertain = (started and not ended) or label=='release_timeout'
+        if label=='recorder_replaced' and body['owner']!=0x10060001:
+            raise ValueError('Interrupted Live capture cleared another recording owner')
+        if (commands != expected_commands or selectors != ([1] if uncertain or label=='recorder_replaced' else [1,0]) or
                 get(state+worker.ACTIVE) or get(state+worker.READY)!=(2 if uncertain else 1) or
                 get(state+worker.RESULT)!=(0 if started else 0x20)):
             raise ValueError(f'{label}: commands={commands}, selector={selectors}, ready={get(state+worker.READY)}')
-        shot = started and not body['still_owner'] and label not in ('physical_half','scan_timeout')
+        shot = started and not interrupted and not body['still_owner'] and label not in ('physical_half','scan_timeout')
         if body['still_requests'] != int(shot):
             raise ValueError(f'{label}: unexpected number of still requests')
         results[label] = dict(stock_movie_requests=commands.copy(), selector_requests=selectors.copy(),
                               modeled_still_requests=body['still_requests'],
-                              worker_ready=get(state+worker.READY))
+                              worker_ready=get(state+worker.READY),recorder_events=body['notifications'])
         if contacts:
             masks = [worker.HALF,worker.HALF|worker.SHUTTER,worker.HALF,0] if shot else []
             if label == 'release_timeout':
@@ -280,12 +331,17 @@ def verify(stock, build, fixture, sample_dir=None, output_format="both", next_fo
                 returned_to_photo=body['selector']==0, extra_capture_requests=0)
         if publishing:
             generation, cover, movie = struct.unpack('<3I',u.mem_read(state+cap.SHUTTER_FRAME,12))
-            if label in ('completed','early_close'):
+            if label in ('completed','early_close','unrelated_notice'):
                 if (not generation or (cover,movie)!=(PHOTO.key,MOVIE.key)
                         or get(state+cap.TAKE+8)!=committed_format):
                     raise ValueError('Red shutter did not finalize its own cover, movie and format')
+                if label=='completed':
+                    results['retry_after_rejection'].update(second_selector_requests=selectors.copy(),
+                        second_movie_requests=commands.copy(),second_cover_generation=generation)
             elif generation or cover or movie:
                 raise ValueError(f'{label}: unexpectedly finalized an incomplete take')
+            if label in ('early_end','stop_error','recorder_replaced') and (get(state+cap.TAKE) or body['wakes']):
+                raise ValueError(f'{label}: published an incomplete recording')
         if media is not None:
             decoded = media_fingerprint(media.movie)
             elapsed = 1516 if contacts else 1500

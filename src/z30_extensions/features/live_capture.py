@@ -235,7 +235,7 @@ def finish(plan, f, extension, identifiers):
         live = plan.features['live_capture_trial']
         live.pop('repeat_row')
         live.pop('one_shot_consumed_on')
-        live.update(version=26, red_button=True, menu_rows=['Off','Android','iPhone','Both'],
+        live.update(version=27, red_button=True, menu_rows=['Off','Android','iPhone','Both'],
                     persistent_link=True,
                     cover_cancel_inputs=['playback button','shutter half-press'],
                     stop='owned native movie command after the automatic shutter and a 1 s tail')
