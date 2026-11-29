@@ -12,13 +12,13 @@ from .. import live_preferences
 PAGE_INDEX = 960
 VIDEO_FILE_TYPE_PAGE = 207
 ROWS = 4
-# The two capture actions share the source-format hint.
+# Live owns the video page exclusively. Keep its text within that page's
+# reservation so the card framework can use its separate status page.
 TITLE_SLOT = ROOT_SLOT = BLOCKS['video'][0]
 LABEL_SLOT, MARK_SLOT = TITLE_SLOT + 1, TITLE_SLOT + 1 + ROWS
-CURRENT_SLOT = BLOCKS['live_status'][0]
+EDITOR_SLOT = MARK_SLOT + ROWS
+CURRENT_SLOT = EDITOR_SLOT + 1
 REPEAT_ROW = 3
-MARK_SLOTS = tuple(MARK_SLOT + i for i in (0, 1, 2, 1))
-EDITOR_SLOT = MARK_SLOT + 3
 FORMAT, LAYOUT, FD = worker.TOTAL, worker.TOTAL + 4, 4
 FRAME_SAVE = LAYOUT + 4
 TAKE = FRAME_SAVE + live_frame_save.SLOT_SIZE  # sequence, movie key and packed preferences
@@ -97,6 +97,7 @@ def prepare(plan, f, resources, allocation_size, red_button=False):
             movw r0,#{worker.MOVIE_FILE_TYPE};{invoke(worker.READ_SETTING)}cmp r0,#{worker.MP4};
             {constant('r4',empty)}beq file_label;{constant('r4',choose_mp4)}
             file_label:mov r0,r4;movs r1,#{MARK_SLOT+1};movs r2,#0;{call('text')}
+            mov r0,r4;movs r1,#{MARK_SLOT+REPEAT_ROW};movs r2,#0;{call('text')}
             {state_addr}ldr r1,[r0];cmp r1,#1;beq armed;cmp r1,#2;beq repeating;
             {label(off,CURRENT_SLOT)}b done;armed:{label(arm,CURRENT_SLOT)}b done;
             repeating:{label(repeat,CURRENT_SLOT)}
@@ -137,7 +138,7 @@ def prepare(plan, f, resources, allocation_size, red_button=False):
         table = plan.alloc(struct.pack('<4I', *choices))
         codes['bitrate_labels'] = f"""push {{r4,lr}};{label(title,TITLE_SLOT)}
             {''.join(label(ptr,LABEL_SLOT+i) for i,ptr in enumerate(choices))}
-            {''.join(label(empty,slot) for slot in sorted(set(MARK_SLOTS)))}
+            {''.join(label(empty,MARK_SLOT+i) for i in range(ROWS))}
             {state_addr}ldr r2,[r0];cmp r2,#0;beq current;
             ldr r2,[r0,#{FORMAT}];adds r2,#1;cmp r2,#3;it hi;movhi r2,#0;
             current:{constant('r0',table)}ldr r0,[r0,r2,lsl #2];movs r1,#{CURRENT_SLOT};movs r2,#0;{call('text')}

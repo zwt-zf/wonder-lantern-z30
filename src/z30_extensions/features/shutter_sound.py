@@ -358,8 +358,6 @@ def add(plan, modules=False, bitrate=False, aspect=False, zebra=False, stamp=Fal
                 value_slot = mh.STATUS_SLOT if i == 2 else mh.EMPTY_SLOT
             elif is_root or is_sound_group:
                 value_slot = value+i if i<2 else EMPTY_SLOT
-            elif live_capture and index == bu.PAGE_INDEX:
-                value_slot = bu.MARK_SLOTS[i]
             else:
                 value_slot = value+i
             struct.pack_into('<I', control, 20, value_slot)

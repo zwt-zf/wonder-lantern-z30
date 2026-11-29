@@ -1,6 +1,6 @@
 import unittest
 
-from z30_extensions.features import date_stamp_ui, menu_slots, module_host, portrait_menu, sound_layout, zebra_ui
+from z30_extensions.features import date_stamp_ui, live_capture, menu_slots, module_host, portrait_menu, sound_layout, zebra_ui
 from z30_extensions.features.menu_slots import BLOCKS, STOCK_SLOTS, page_slots
 
 
@@ -20,6 +20,14 @@ class MenuSlotTests(unittest.TestCase):
     def test_a_page_cannot_outgrow_its_block(self):
         with self.assertRaises(ValueError):
             page_slots('zebra', 3)
+
+    def test_live_choices_editor_and_current_value_have_separate_video_slots(self):
+        base, size = BLOCKS['video']
+        slots = [live_capture.TITLE_SLOT, live_capture.EDITOR_SLOT, live_capture.CURRENT_SLOT]
+        for start in (live_capture.LABEL_SLOT, live_capture.MARK_SLOT):
+            slots.extend(range(start, start + live_capture.ROWS))
+        self.assertEqual(len(slots), len(set(slots)))
+        self.assertTrue(set(slots).issubset(range(base, base + size)))
 
     def test_every_owned_slot_stays_inside_its_block(self):
         base, size = BLOCKS['stamp']
