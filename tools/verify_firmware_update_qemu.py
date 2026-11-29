@@ -660,6 +660,57 @@ def prepare_playback_card(session):
                     dict(pc=h['pc'], result=h['registers']['r0']) for h in mount['observations']])
 
 
+def observe_card_loader(s, loader, image, stock_size, resident_id, volume):
+    """Observe the unmodified resident and the guest filesystem on a mounted card."""
+    cell = int(loader['cell'], 16)
+    def read_prefix(path, length):
+        # Use the same file service and immutable path as the resident.
+        # The lower-level FAT service has different long-name behavior.
+        pointer = 0x10020000 + image.index(path.encode('ascii') + b'\0', stock_size-2)
+        obj = struct.pack('<3I', pointer, 0, 0xffffffff) + bytes(36)
+        opened = s.input(0x103382a2, [('scratch', 0), 0, 0], payload=obj)
+        if int(opened['registers']['r0'], 16) != 0x04370080:
+            return b''
+        fd, = struct.unpack_from('<I', bytes.fromhex(opened['scratch']['result']), 8)
+        try:
+            raw = s.input(0x102c8a3a, [fd, ('scratch', 4), length, ('scratch', 0)],
+                          payload=bytes(length+4))
+            data = bytes.fromhex(raw['scratch']['result'])
+            count = int.from_bytes(data[:4], 'little')
+            if int(raw['registers']['r0'], 16) != 0 or count > length:
+                raise RuntimeError(f'Guest could not read {path}')
+            return data[4:4+count]
+        finally:
+            if int(s.input(0x102c89ee, [fd])['registers']['r0'], 16) != 0:
+                raise RuntimeError(f'Guest could not close {path}')
+    prefix = read_prefix(loader['path'], 32)
+    readings = []
+    result = dict(resident=resident_id, cell=readings, mount=volume, header=prefix.hex())
+    if not prefix:
+        inserted = s.input(0x103615cc, [('scratch', 0)], payload=struct.pack('<4I',0,1,1,0), seconds=90)
+        result['album_insert'] = inserted['registers']['r0']
+        prefix = read_prefix(loader['path'], 32)
+        result['header_after_insert'] = prefix.hex()
+    outcome = s.out/'card-loader.json'
+    outcome.write_text(json.dumps(result,indent=2),encoding='utf-8')
+    for _ in range(12):
+        value = int.from_bytes(s.remote.memory(cell, 4), 'little')
+        readings.append(hex(value))
+        if value & 0x8000:
+            break
+        if len(readings) == 4 and not any(int(item,16) for item in readings):
+            from liveview_session import start
+            result['photo_live_view_start'] = True
+            outcome.write_text(json.dumps(result,indent=2),encoding='utf-8')
+            start(s)
+        s.run_for(1)
+    if value & 0x8000:
+        result['log'] = read_prefix(loader['log'], 128).decode('ascii')
+    outcome.write_text(json.dumps(result,indent=2),encoding='utf-8')
+    if (value & 0xffff) != 0x8100 or 'S=01' not in result.get('log', ''):
+        raise RuntimeError(f'Resident load not confirmed: {result}')
+
+
 def indexed_movie(s,movie_path):
     folder, name = movie_path.split('\\')[-2:]
     movie_id = (int(folder[:3]) << 19) | (int(name[4:8]) << 5) | {'.MP4':6,'.MOV':5}[name[-4:]]
@@ -855,6 +906,8 @@ def main(argv=None):
     p.add_argument('--output-dir', type=Path, required=True)
     p.add_argument('--image', type=Path)
     p.add_argument('--report', type=Path)
+    p.add_argument('--observe-card-loader', action='store_true',
+                   help='Mount the SD image and observe the resident loader and its own on-card log')
     p.add_argument('--live-menu', action='store_true', help='Exercise the Live trial menu instead of the update row')
     p.add_argument('--photo-editor', action='store_true', help='Open the original picture Retouch page and focus the Live row')
     p.add_argument('--editor-exit-inputs', action='store_true', help='Deliver the two body exit controls with a pending edit')
@@ -951,6 +1004,8 @@ def main(argv=None):
         p.error('--settings-fixture requires the standalone Live menu check')
     if bool(a.image) != bool(a.report) or ((a.live_menu or a.photo_editor) and not a.image):
         p.error('The trial requires both --image and --report')
+    if a.observe_card_loader and not (a.image and a.sd_image and a.prepare_playback_card):
+        p.error('--observe-card-loader needs --image, --report, --sd-image and --mount-card')
     sys.path.insert(0, str(a.qemu_root.resolve() / 'tools'))
     from display_session import Session
 
@@ -994,6 +1049,11 @@ def main(argv=None):
                     scatter.append((0xc1800000 + address - 0x11f81c94, new))
             size = (a.qemu_root / '.local/firmware/eg2090_0120a0.bi').stat().st_size
             write(0x10020000 + size - 2, image[size - 2:])
+            if a.observe_card_loader:
+                loader = report['features']['card_loader']
+                stub = int(loader['functions']['stub'], 16)
+                if s.remote.memory(stub, 32) != image[stub-0x10020000:stub-0x10020000+32]:
+                    raise RuntimeError('The emulator does not map the resident loader code')
         s.input(0x102355ee, [0xc182e688, 1]); s.run_for(2)
         if a.image:
             for address, new in scatter:
@@ -1010,6 +1070,9 @@ def main(argv=None):
                                  seconds=90)
                 volume['album_notification_result'] = insert['registers']['r0']
             (s.out/'card-volume.json').write_text(json.dumps(volume,indent=2),encoding='utf-8')
+        if a.observe_card_loader:
+            observe_card_loader(s, loader, image, size, report['resident_id'], volume)
+            return
         def verify_card_file():
             file_result = read_playback_file(s, a.playback_file, a.playback_reference)
             (s.out/'card-file.json').write_text(json.dumps(file_result,indent=2),encoding='utf-8')
