@@ -1,15 +1,13 @@
-"""QEMU-only: Setup -> Firmware version must open and reach its update action.
+"""Compare the Z30 firmware version page and Live menus in QEMU.
 
-Every build handed over for camera tests must keep the stock update path, the
-only way back from a bad build. Without --image the stock firmware runs; with
+Without --image the stock firmware runs; with
 --image/--report the built EG edits and owned tail are replayed. The setup
 list is walked upward from its first row (wrapping to the end) with stock key
 events until Firmware version (stock row 37, the last stock row; owned rows
 may follow it) has focus; touching it opens the page, which must be the stock
-run's page (--expect-page 0xC1839680) and is saved as a frame. The stock page
-offers its update action only with a package on a mounted card, which this
-QEMU update-menu run does not mount by default. The playback diagnostics
-can mount an SD image through the guest filesystem; update itself is untested.
+run's page (--expect-page 0xC1839680) and is saved as a frame. Use --mount-card
+with --sd-image to open the menu with a card mounted by the guest. Reaching
+the version page does not establish that a camera can reinstall its firmware.
 """
 import argparse
 import hashlib
@@ -877,8 +875,8 @@ def main(argv=None):
     p.add_argument('--inspect-player-movie',help='Observe the indexed movie in stock playback, or open it through the Live row with --photo-editor and a modeled capture association')
     p.add_argument('--playback-from-liveview', action='store_true',
                    help='Start the stock playback test from the emulator shooting UI fixture instead of My Menu')
-    p.add_argument('--prepare-playback-card', action='store_true',
-                   help='Run stock card initialization on the SD snapshot before the playback probe')
+    p.add_argument('--prepare-playback-card','--mount-card', action='store_true',
+                   help='Run the stock card initialization on the SD snapshot before opening a menu')
     p.add_argument('--index-playback-card', action='store_true',
                    help='Send a simulated insertion notification to the stock album service and require the JPEG to resolve by number')
     p.add_argument('--settings-fixture', type=Path, help='Exercise Live preference keys using the settings SD model in this guest')
@@ -927,10 +925,10 @@ def main(argv=None):
         p.error('--editor-retry-movie requires an indexed DCF MP4 path, --photo-editor and --index-playback-card')
     if a.playback_reference and (not a.playback_file or not a.playback_reference.is_file()):
         p.error('--playback-reference requires a readable local file and --playback-file')
-    if a.prepare_playback_card and not a.playback_file:
-        p.error('--prepare-playback-card requires --playback-file')
-    if a.index_playback_card and not a.prepare_playback_card:
-        p.error('--index-playback-card requires --prepare-playback-card')
+    if a.prepare_playback_card and not a.sd_image:
+        p.error('--mount-card requires --sd-image')
+    if a.index_playback_card and not (a.prepare_playback_card and a.playback_file):
+        p.error('--index-playback-card requires --mount-card and --playback-file')
     if a.playback_file and (not a.sd_image or not (a.playback_key_probe or a.inspect_stock_photo or a.stock_video_start or a.editor_retry_movie or a.photo_button_fixture or a.publication_reference or a.inspect_player_movie) or
                             not re.fullmatch(r'A:\\DCIM\\[0-9]{3}[A-Z0-9_]{5}\\[A-Z0-9_]{4}[0-9]{4}\.JPG', a.playback_file)):
         p.error('--playback-file requires a DCF JPEG path, --sd-image, and a playback, editor retry or stock video start probe')

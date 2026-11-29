@@ -9,7 +9,7 @@ Wonder Lantern Z30 is the WonderLantern organization's experimental firmware ext
 > - keep the unmodified `Z_30_0120.bin`;
 > - know how to update again from **Setup menu → Firmware version**.
 >
-> As long as the update page opens, you can return to stock firmware. Every test build the project hands out is checked for this first. The builder itself never connects to the camera or writes to an SD card.
+> The project checks access to the firmware version page in the simulator. Nikon lists C 1.00–1.11 as the supported starting versions for its C 1.20 update. Restoring a camera that already reports C 1.20 with that same package still needs independent verification. The builder writes its output locally. [Nikon C 1.20 update instructions](https://downloadcenter.nikonimglib.com/en/download/fw/556.html)
 
 ## Features
 
