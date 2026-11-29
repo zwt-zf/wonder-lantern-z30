@@ -218,7 +218,8 @@ def _check_capabilities(plan, resident):
     from .platform.fonts import CJK_FONTS, coverage
     for font in CJK_FONTS:
         have = coverage(font, False) | set(map(ord, caps['glyphs'].get(str(font), '')))
-        missing = ''.join(sorted(c for c in cjk_fonts.label_chars(font) if ord(c) not in have))
+        labels = cjk_fonts.label_chars(font, getattr(plan, 'feature_labels', ()))
+        missing = ''.join(sorted(c for c in labels if ord(c) not in have))
         if missing:
             raise ValueError(f'Labels need characters the resident fonts lack ({missing}): '
                              'build a new resident EG and flash it')

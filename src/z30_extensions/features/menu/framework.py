@@ -23,7 +23,7 @@ from .slots import BLOCKS
 # whose build has one member puts that member straight on the root; an empty one
 # is left out; a root that would hold a single category lists its members instead.
 # A None title marks a member that is always a root row (the sound's own group page).
-CATEGORIES = (('photo', 'Photo', ('aspect', 'zebra', 'stamp', 'grain', 'nef')),
+CATEGORIES = (('photo', 'Photo', ('aspect', 'zebra', 'stamp', 'grain', 'nef', 'live_photo')),
               ('focus', 'Focus & display', ('trk3d', 'afcol', 'portrait')),
               ('video', 'Video', ('bitrate', 'gyro')),
               ('sound', None, ('sound',)),
@@ -121,7 +121,9 @@ def seed_record(plan, menu_object, callback, name):
 
 
 def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=False, zebra=False, stamp=False, grain=False, portrait=False, nef=False, gyro=False, trk3d=False, afcol=False, wireless=False, aspect_trace=False, aspect_border=False, aspect_border_diagnostic=False, aspect_border_lease=False, aspect_mask=False, aspect_mask_trial=False, precapture_probe=False, cmos_dump=False, cmos_trace=False, cmos_spi=False, cmos_window=False, lut_sd=False, lut_cube_text=None, lut_size=17,
-        build_tag='dev', resident_id=None, feature_count=None):
+        build_tag='dev', resident_id=None, feature_count=None, live_photo=False):
+    if live_photo and (bitrate or wireless or lut_sd or precapture_probe or cmos_dump):
+        raise ValueError('Live Photo shares its menu page with the video settings')
     if lut_sd and (wireless or bitrate or precapture_probe):
         raise ValueError('SD LUT research menu requires the independent experimental page slot')
     if precapture_probe and (wireless or bitrate):
@@ -135,7 +137,7 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         raise ValueError('Wireless research menu and bitrate menu currently share one owned page slot')
     bitrate = bitrate or wireless or precapture_probe or lut_sd or cmos_dump
     # A menu tab is always grouped, so its root has the status page even without feature pages.
-    grouped = bool(menu_tab or modules or bitrate or aspect or zebra or stamp or grain or portrait or nef or gyro or trk3d or afcol)
+    grouped = bool(live_photo or menu_tab or modules or bitrate or aspect or zebra or stamp or grain or portrait or nef or gyro or trk3d or afcol)
     if not (sound or grouped):
         raise ValueError('The extension menu needs the shutter sound or at least one feature page')
     if sound:
@@ -172,7 +174,7 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         sizes.update(ensure=sizes['ensure'] + 128, getter=sizes['getter'] + 64,
                      route=sizes['route'] + 64, action=sizes['action'] + 128)
     # Research builds keep their single-purpose page inside the custom menu only.
-    present = {key for key, on in dict(modules=modules, bitrate=bitrate, aspect=aspect, zebra=zebra, stamp=stamp, grain=grain,
+    present = {key for key, on in dict(live_photo=live_photo, modules=modules, bitrate=bitrate, aspect=aspect, zebra=zebra, stamp=stamp, grain=grain,
                portrait=portrait, nef=nef, gyro=gyro, trk3d=trk3d, afcol=afcol, sound=sound and grouped).items() if on}
     root_keys, categories = root_layout(present) if grouped else ([], [])
     card = bool(getattr(plan, 'card', False))
@@ -202,8 +204,13 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
             sizes[f'init_{name}'] = 128
             # Builds without the portrait page keep their earlier layout byte for byte.
             sizes.update({f'direct_{key}': 96 for key in keys if key != 'portrait' or portrait})
+    if live_photo:
+        sizes.update(row=sizes['row'] + 256, editor_select=128, editor_label=48)
     f = {name: plan.alloc(bytes(size)) for name, size in sizes.items()}
     from . import text as ui_text
+    if live_photo:
+        from .. import live_capture
+        plan.feature_labels = getattr(plan, 'feature_labels', ()) + tuple(live_capture.TRANSLATIONS.values())
     if grain:
         # Its title uses characters outside the stock fonts; only builds with the page add them.
         from ..photo.film_grain_ui import TITLE
@@ -264,6 +271,9 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         from ..modules import host as mh
         register('modules', mh, 4, prefix='module', value_slot=mh.STATUS_SLOT,
                  prepare=lambda: mh.prepare(plan, f, text_resources))
+    if live_photo:
+        register('live_photo', live_capture, live_capture.ROWS, prefix='bitrate',
+                 restore=('bitrate_restore',), red_button=True)
     if bitrate:
         if lut_sd:
             from ..lut import ui as bu
@@ -390,7 +400,15 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
     if grouped and sound:
         owned_pages.append(SOUND_GROUP_INDEX)
     owned_pages += [cat['index'] for cat in categories] + ([STATUS_INDEX] if status else [])
-    codes['row'] = ui_text.row_code(f, SETUP_OBJECT, ENTRY_ID, owned_pages, native)
+    render_menus = list(native)
+    if live_photo:
+        from .. import live_photo_editor
+        editor_id = next(native_ids)
+        used.add(editor_id)
+        by_key['live_photo']['editor_id'] = editor_id
+        render_menus.append(dict(object=live_photo_editor.PAGE, first_row=10, ids=(editor_id,),
+                                 select='editor_select', labels='editor_label'))
+    codes['row'] = ui_text.row_code(f, SETUP_OBJECT, ENTRY_ID, owned_pages, render_menus)
     for menu in native:
         # Stock menu leaves parent to the tab container, whose current child is the
         # menu the row was opened from, so back and a confirmed choice both return there.

@@ -239,7 +239,7 @@ def row_code(functions, setup_object, entry_id, owned_pages, native=()):
                           for row, ident in enumerate(menu['ids']))
         menus += f'''native{number}: {c('r4',menu['object'])} cmp r0,r4; bne {following};
             ldrh r3,[r1,#24]; {matches} b restore;
-            fix{number}: {call(menu['select'])} {call('labels')}
+            fix{number}: {call(menu['select'])} {call(menu.get('labels', 'labels'))}
             ldr r0,[sp]; ldr r1,[r0,#40]; ldr r1,[r1,#12];
             movs r3,#28; mla r1,r4,r3,r1; str r1,[sp,#4]; b restore;'''
     first = 'native0' if native else 'owned'
