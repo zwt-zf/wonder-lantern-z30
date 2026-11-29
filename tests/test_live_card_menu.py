@@ -1,4 +1,4 @@
-"""Execute the Live menu labels after linking and relocating the actual card package."""
+"""Execute the Live menu and record-button handler from a relocated card package."""
 import importlib.util
 import struct
 import unittest
@@ -17,7 +17,8 @@ SOURCE = Path(__file__).resolve().parents[1] / 'Z_30_0120.bin'
 class LiveCardTests(unittest.TestCase):
     def test_relocated_card_menu(self):
         from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_HOOK_CODE
-        from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_SP, UC_ARM_REG_R0, UC_ARM_REG_R1
+        from unicorn.arm_const import (UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_SP,
+                                       UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3)
         from test_card import Memory
 
         stock = extract_eg(SOURCE.read_bytes())
@@ -67,3 +68,36 @@ class LiveCardTests(unittest.TestCase):
             self.assertNotIn(live.EDITOR_SLOT, labels)
             run('editor_label')
             self.assertEqual(labels[live.EDITOR_SLOT], 'Select Live cover')
+
+        # Observe the scheduling boundary. The worker handles recording after
+        # the stock task service accepts the event.
+        queue = 0x10199cdc
+        cpu.mem_map(queue & ~4095, 4096)
+        posted = []
+        def accept(emu, address, size, data):
+            posted.append(emu.reg_read(UC_ARM_REG_R0))
+            emu.reg_write(UC_ARM_REG_R0, 0)
+            emu.reg_write(UC_ARM_REG_PC, emu.reg_read(UC_ARM_REG_LR))
+        cpu.hook_add(UC_HOOK_CODE, accept, begin=queue, end=queue)
+        def put(field, value):
+            cpu.mem_write(offset + field, struct.pack('<I', value))
+        def press(shutter, buttons):
+            for reg, value in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3),
+                                  (offset, shutter, 0, buttons)):
+                cpu.reg_write(reg, value)
+            run('live_event')
+        put(live.worker.ARM, 0)
+        put(live.worker.READY, 1)
+        press(0, live.REC)
+        self.assertEqual(posted, [])
+        put(live.worker.ARM, 2)
+        put(live.COMMITTED, 258)
+        put(live.CARD_EPOCH, 17)
+        press(live.HALF, 0)
+        self.assertEqual(posted, [])
+        press(0, live.REC)
+        self.assertEqual(posted, [offset + live.worker.TASK])
+        for field, expected in ((live.worker.ACTIVE, 1), (live.AT_TRIGGER, 258), (live.TRIGGER_EPOCH, 17)):
+            self.assertEqual(struct.unpack('<I', cpu.mem_read(offset+field,4))[0], expected)
+        press(0, live.REC)
+        self.assertEqual(len(posted), 1)
