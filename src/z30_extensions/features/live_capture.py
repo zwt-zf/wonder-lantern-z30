@@ -6,6 +6,7 @@ from . import live_huawei, live_frame_save, live_card_export, live_auto_export, 
 from . import live_history, live_photo_editor
 from ..assembly import assemble, constant, invoke, jump
 from .menu.slots import BLOCKS
+from .menu.layout import RESULT as MENU_RESULT
 from .sound.settings import settings_code
 from .. import live_preferences
 
@@ -157,10 +158,12 @@ def prepare(plan, f, resources, allocation_size, red_button=False):
             cmp r5,#0;bne format;movs r1,#0;{call('live_arm')}b parent;
             format:movw r0,#{worker.MOVIE_FILE_TYPE};{invoke(worker.READ_SETTING)}cmp r0,#{worker.MP4};beq save;
             movs r0,#2;movs r1,#{VIDEO_FILE_TYPE_PAGE};{invoke(0x1045f732)}b done;
-            save:subs r5,#1;ldr r7,[r6,#{FORMAT}];str r5,[r6,#{FORMAT}];
+            save:mov r0,r6;{call('live_prepare')}cmp r0,#1;bne unavailable;
+            subs r5,#1;ldr r7,[r6,#{FORMAT}];str r5,[r6,#{FORMAT}];
             {call('live_save')}cmp r0,#1;beq enable;str r7,[r6,#{FORMAT}];mov r0,r4;{call('show_error')}b done;
             enable:ldr r1,[r6,#{LAYOUT}];orr r1,r5,r1,lsl #8;str r1,[r6,#{COMMITTED}];
-            mov r0,r6;movs r1,#2;{call('live_arm')}
+            dmb ish;movs r1,#2;str r1,[r6,#{worker.ARM}];b parent;
+            unavailable:{call('get')}movs r1,#8;str r1,[r0,#{MENU_RESULT}];mov r0,r4;{call('show_error')}b done;
             parent:mov r0,r4;{call('page_return')}done:movs r0,#0;pop {{r4-r8,pc}};"""
     codes.update(worker.routines(f,state,TAKE,COMMITTED,AT_TRIGGER,CARD_EPOCH,TRIGGER_EPOCH,
                                  SHUTTER_CONTROL,SHUTTER_AUTO,SHUTTER_FRAME,HISTORY))
@@ -245,7 +248,7 @@ def finish(plan, f, extension, identifiers):
         live = plan.features['live_capture_trial']
         live.pop('repeat_row')
         live.pop('one_shot_consumed_on')
-        live.update(version=28, red_button=True, menu_rows=['Off','Android','iPhone','Both'],
+        live.update(version=29, red_button=True, menu_rows=['Off','Android','iPhone','Both'],
                     persistent_link=True, edited_cover_link=True, link_gui_buffer_offset=LINK_GUI_BUFFER,
                     cover_cancel_inputs=['playback button','shutter half-press'],
                     stop='owned native movie command after the automatic shutter and a 1 s tail')

@@ -14,7 +14,7 @@ RECORDER_FILE_KEY = 0x10290132
 SHUTTER_ROLE, READ_SETTING = 0x117A, 0x101990A0
 MOVIE_FILE_TYPE, MP4 = 0x0C06, 1
 HALF, SHUTTER, MOVIE = 0x80000000, 0x40000000, 0x2000
-SIZES = dict(live_state=64, live_arm=416, live_event=288, live_worker=1088, live_end=128,
+SIZES = dict(live_state=64, live_prepare=320, live_arm=128, live_event=288, live_worker=1088, live_end=128,
              live_entry=80)
 
 
@@ -50,20 +50,26 @@ def routines(f, offset, take, committed, at_trigger, card_epoch, trigger_epoch,
     terminal = c('r1', f['live_end'] | 1)
     state = f"""push {{r4,lr}};{call('get')}cmp r0,#0;beq done;
         {c('r1',offset)}add r0,r1;done:pop {{r4,pc}};"""
-    # Initialize once, on menu selection. Event and worker live in the page allocation.
-    arm = f"""push {{r4-r8,lr}};mov r4,r0;mov r8,r1;
-        ldr r2,[r4,#{ACTIVE}];cmp r2,#0;bne busy;cmp r8,#0;beq arm_done;
-        ldr r2,[r4,#{READY}];cmp r2,#1;beq arm_done;cmp r2,#0;bne done;
+    # Register the worker without enabling capture. A failed or uncertain
+    # registration stays unavailable until reboot to avoid creating two tasks.
+    prepare = f"""push {{r4-r6,lr}};mov r4,r0;
+        ldr r2,[r4,#{READY}];cmp r2,#1;beq prepared;cmp r2,#0;bne failed;
+        ldr r2,[r4,#{ACTIVE}];cmp r2,#0;bne failed;
         movs r2,#2;str r2,[r4,#{READY}];
         add r5,r4,#{CONFIG};movs r1,#1;str r1,[r5];movs r1,#32;str r1,[r5,#4];
         movw r1,#16384;str r1,[r5,#8];{c('r1',0x494c4c57)}str r1,[r5,#16];
         add r6,r4,#{TASK};add r0,r6,#32;add r1,r5,#16;{n(0x10199D78)}
-        ldr r0,[r6,#32];cmp r0,#0;ble done;
+        ldr r0,[r6,#32];cmp r0,#0;ble failed;
         {c('r0',f['live_task_dispatch']|1)}str r0,[r6,#44];movs r0,#3;str r0,[r6,#48];
         mov r0,r6;{c('r1',f['live_entry']|1)}mov r2,r5;{n(0x10219876)}
-        cmp r0,#0;bne done;ldr r0,[r6];cmp r0,#0;ble done;
-        mov r0,r6;{n(0x10199CD6)}cmp r0,#0;bne done;
+        cmp r0,#0;bne failed;ldr r0,[r6];cmp r0,#0;ble failed;
+        mov r0,r6;{n(0x10199CD6)}cmp r0,#0;bne failed;
         movs r0,#1;str r0,[r4,#{READY}];
+        prepared:movs r0,#1;pop {{r4-r6,pc}};
+        failed:movs r0,#0;pop {{r4-r6,pc}};"""
+    arm = f"""push {{r4-r8,lr}};mov r4,r0;mov r8,r1;
+        ldr r2,[r4,#{ACTIVE}];cmp r2,#0;bne busy;cmp r8,#0;beq arm_done;
+        {call('live_prepare')}cmp r0,#1;bne done;
         arm_done:dmb ish;str r8,[r4,#{ARM}];b done;
         busy:cmp r8,#0;bne done;str r8,[r4,#{ARM}];movs r0,#1;str r0,[r4,#{CANCEL}];
         done:pop {{r4-r8,pc}};"""
@@ -137,5 +143,5 @@ def routines(f, offset, take, committed, at_trigger, card_epoch, trigger_epoch,
         {finish_take(f, take, at_trigger, card_epoch, trigger_epoch, shutter_auto, shutter_frame, history)}
         idle:ldr r0,[r10];tst r0,#1;it ne;addne r0,#1;str r0,[r10];dmb ish;movs r0,#0;dmb ish;str r0,[r4,#{ACTIVE}];
         done:movs r0,#0;pop {{r4-r10,pc}};"""
-    return dict(live_state=state, live_arm=arm, live_event=event, live_worker=worker,
+    return dict(live_state=state, live_prepare=prepare, live_arm=arm, live_event=event, live_worker=worker,
                 live_entry=entry, live_end=complete)

@@ -12,3 +12,5 @@ python patch.py live-photo --card --patch-only --source Z_30_0120.bin --output o
 输出文件为 `output/live-card/Z30/WL.PATCH`，供已安装匹配 Wonder Lantern 常驻加载器的机身使用。v0.6.0 参考构建的加载器编号为 `0x67f308e7`。原厂 C 1.20 机身不能仅靠复制这个文件启用实况功能。这个实验包的真机启动、拍摄、回放，以及 iPhone 系统相册导入仍待验证。
 
 可在已安装 Unicorn 的环境运行 `python -m unittest discover -s tests -p test_live_card_menu.py`。该测试构建并解析卡包，通过上游参考加载器将它重定位，在 ARM 模拟器上执行四种设置和润饰菜单的文字显示代码。
+
+选择 Android、iPhone 或双格式时，相机会先准备拍摄任务，再保存格式并启用红键。首次准备失败会显示“设置保存失败”，卡上原有格式保持不变。切到“关闭”会停用红键。重新开机时默认关闭，最近一次保存的格式仍保存在卡上。可用 `python -m unittest discover -s tests -p test_live_card_settings.py` 复测格式切换、重启、非 MP4 跳转及失败后的状态。
