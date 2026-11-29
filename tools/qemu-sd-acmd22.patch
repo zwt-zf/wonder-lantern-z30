@@ -1,0 +1,14 @@
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -2250,8 +2250,10 @@
+ /* ACMD22 */
+ static sd_rsp_type_t sd_acmd_SEND_NUM_WR_BLOCKS(SDState *sd, SDRequest req)
+ {
++    uint32_t wire_count = cpu_to_be32(sd->blk_written);
++
+     return sd_cmd_to_sendingdata(sd, req, 0,
+-                                 &sd->blk_written, sizeof(sd->blk_written));
++                                 &wire_count, sizeof(wire_count));
+ }
+
+ /* ACMD23 */

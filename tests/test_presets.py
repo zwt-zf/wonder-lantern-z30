@@ -10,6 +10,13 @@ from z30_extensions.cli import choose_presets, main
 
 
 class PresetTests(unittest.TestCase):
+    def test_live_photo_uses_sound_menu_and_its_own_video_page(self):
+        self.assertEqual(resolve_presets('live-photo')[1], ['shutter-sound', 'live-photo'])
+        self.assertNotIn('live-photo', resolve_presets('full')[1])
+        for selection in (['full', 'live-photo'], ['live-photo', 'bitrate-slowmo-uncap']):
+            with self.subTest(selection=selection), self.assertRaisesRegex(ValueError, 'same video menu'):
+                resolve_presets(selection)
+
     def test_wifi_5ghz_is_in_full_and_composes_without_duplicates(self):
         self.assertIn('wifi-5ghz', PRESETS)
         self.assertEqual(resolve_presets('wifi-5ghz')[1], ['wifi-5ghz'])

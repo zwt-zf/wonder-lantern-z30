@@ -15,7 +15,7 @@ from ..assembly import constant, invoke
 def settings_code(f, path, *, state_get='get', close='settings_close',
                   magic=CONFIG_MAGIC, enabled_offset=ENABLED, selected_offset=SELECTED,
                   fd_offset=SETTINGS_FD, enabled_max=1, selected_max=4,
-                  load_sound=True, restore_enabled=False):
+                  load_sound=True, restore_enabled=False, enabled_default=None):
     """Emit a checked SD record; optional layout supports independent video state."""
     CONFIG_MAGIC, ENABLED, SELECTED, SETTINGS_FD = magic, enabled_offset, selected_offset, fd_offset
     c = constant
@@ -32,6 +32,7 @@ def settings_code(f, path, *, state_get='get', close='settings_close',
         mov r0,sp;movs r1,#48;{n(0x10199c40)}
         mvn r0,#0;str r0,[sp,#8];mov r0,sp;{c('r1',path)}{n(0x1033829e)}
     """
+    default = '' if enabled_default is None else f'movs r0,#{enabled_default}; str r0,[r4,#{ENABLED}];'
     # Native wrapper 10338414 converts raw zero-success to SUCCESS.
     # Raw write 102c8a6a is operation 9, with the same count-out convention.
     return {
@@ -63,6 +64,7 @@ def settings_code(f, path, *, state_get='get', close='settings_close',
         """,
         'restore_settings': f"""
             push {{r4-r8,lr}};sub sp,#72;{call('get')}mov r4,r0;cmp r4,#0;beq done;
+            {default}
             {initialize}
             mov r0,r4;{call('settings_close')}cmp r0,#1;bne done;
             mov r0,sp;movs r1,#0;movs r2,#0;{n(0x103382a2)}

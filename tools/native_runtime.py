@@ -3,12 +3,29 @@
 No filesystem, camera, MMIO or GPU model. Initialized stock scatter bytes are
 copied by the fixture; property storage is seeded from native descriptors.
 """
+import hashlib
+import json
 import struct
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_HOOK_CODE
 from unicorn.arm_const import *
 from z30_extensions.platform.z30_120 import BASE, SCATTER, StockImage
 
 RAM, STACK, STOP = 0x50000000, 0x60000000, 0x600FF000
+
+
+def read_live_image(path):
+    """Read a CLI module or a research build, and validate the matching report."""
+    if path.is_dir():
+        image_path, report_path = path/'EG209020.BIN', path/'report.json'
+    else:
+        image_path, report_path = path, path.with_suffix('.json')
+    image = image_path.read_bytes()
+    report = json.loads(report_path.read_text(encoding='utf-8'))
+    if hashlib.sha256(image).hexdigest() != report['sha256']:
+        raise ValueError('Image hash differs from its build report')
+    if 'live_capture_trial' not in report.get('features',{}):
+        raise ValueError('The supplied image has no Live capture feature')
+    return image, report
 
 
 class Context:

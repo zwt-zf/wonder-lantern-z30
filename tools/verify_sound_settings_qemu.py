@@ -8,9 +8,8 @@ from pathlib import Path
 
 MODEL=0x12100000
 CONFIG=0xc6001000
-WAV=0x12101000
 
-def prepare(target):
+def prepare(target, model_base=MODEL):
  sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
  from z30_extensions.assembly import constant as c,invoke as n,assemble,jump
  from z30_extensions.features.sound_layout import CONFIG_MAGIC,SUCCESS
@@ -21,7 +20,7 @@ def prepare(target):
   0x103382a2:f'''ldr r3,[r0];ldrb r3,[r3,#3];cmp r3,#87;ite eq;moveq r3,#7;movne r3,#8;
      str r3,[r0,#8];{c('r0',SUCCESS)}bx lr;''',
   0x10338414:f'''push {{r4-r8,lr}};mov r4,r3;mov r5,r1;ldr r0,[r0,#8];cmp r0,#7;bne wav;
-     {c('r6',CONFIG)}movs r7,#16;b copy;wav:{c('r6',WAV)}movs r7,#{len(wav)};
+     {c('r6',CONFIG)}movs r7,#16;b copy;wav:{c('r6',model_base+4096)}movs r7,#{len(wav)};
      copy:cmp r2,r7;it lo;movlo r7,r2;mov r0,r5;mov r1,r6;mov r2,r7;{n(0x10199bdc,thumb=False)}
      str r7,[r4];{c('r0',SUCCESS)}pop {{r4-r8,pc}};''',
   0x1033832e:f'''mvn r1,#0;str r1,[r0,#8];{c('r0',SUCCESS)}bx lr;''',
@@ -31,9 +30,9 @@ def prepare(target):
  }
  edits=[]
  for idx,(site,source) in enumerate(sources.items()):
-  address=MODEL+idx*256;raw=assemble(source,address,256)
+  address=model_base+idx*256;raw=assemble(source,address,256)
   edits.append(dict(site=site,address=address,code=raw.hex(),jump=jump(site,address,12).hex()))
- target.write_text(json.dumps(dict(config=CONFIG,wav_address=WAV,wav=wav.hex(),magic=CONFIG_MAGIC,services=edits),indent=2)+'\n')
+ target.write_text(json.dumps(dict(config=CONFIG,wav_address=model_base+4096,wav=wav.hex(),magic=CONFIG_MAGIC,services=edits),indent=2)+'\n')
 
 def verify(a):
  sys.path.insert(0,str(a.qemu_root.resolve()/'tools'))
@@ -60,7 +59,7 @@ def verify(a):
   for e in fixture['services']:
    write(e['address'],bytes.fromhex(e['code']));write(e['site'],bytes.fromhex(e['jump']))
    s.audit.append({'diagnostic_sd_service_overlay':hex(e['site']),'fixture_code':hex(e['address'])})
-  write(WAV,bytes.fromhex(fixture['wav']));write(CONFIG,cfg(1,3))
+  write(fixture['wav_address'],bytes.fromhex(fixture['wav']));write(CONFIG,cfg(1,3))
   sound=report['features']['shutter_sound'];f={k:int(v,16)&~1 for k,v in sound['functions'].items()}
   anchor=int(sound['state_anchor'],16);assert int.from_bytes(s.remote.memory(anchor,4),'little')in (0,int(sound['anchor_table'],16))
   # No menu entry: the photo trigger allocates state and restores preferences.
@@ -85,8 +84,8 @@ def verify(a):
  finally:s.close()
 
 if __name__=='__main__':
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('--prepare-fixture',type=Path);p.add_argument('--fixture',type=Path);p.add_argument('--qemu-root',type=Path);p.add_argument('--image',type=Path);p.add_argument('--report',type=Path);p.add_argument('--output-dir',type=Path);a=p.parse_args()
- if a.prepare_fixture:prepare(a.prepare_fixture)
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--prepare-fixture',type=Path);p.add_argument('--fixture',type=Path);p.add_argument('--qemu-root',type=Path);p.add_argument('--image',type=Path);p.add_argument('--report',type=Path);p.add_argument('--output-dir',type=Path);p.add_argument('--model-base',type=lambda value:int(value,0),default=MODEL);a=p.parse_args()
+ if a.prepare_fixture:prepare(a.prepare_fixture, a.model_base)
  else:
   if not all((a.fixture,a.qemu_root,a.image,a.report,a.output_dir)):p.error('Verification needs fixture, qemu-root, image, report and output-dir')
   verify(a)

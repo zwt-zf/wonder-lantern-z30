@@ -16,6 +16,14 @@ SIMPLIFIED, TRADITIONAL = 26, 27
 # checked against the extended fonts.
 UNICODE_STYLE = 120
 TRANSLATIONS = {
+    'Live capture trial': ('实况拍摄', '實況拍攝'),
+    'Export format': ('输出格式', '輸出格式'),
+    'Both': ('两种', '兩種'),
+    'Arm next half press': ('下次半按启动', '下次半按啟動'),
+    'Every half press': ('每次半按启动', '每次半按啟動'),
+    'Select Live cover': ('实况选画面', '實況選畫面'),
+    'Select MP4': ('选 MP4', '選 MP4'),
+    'Off': ('关闭', '關閉'),
     'Photo LUT': ('照片 LUT', '照片 LUT'),
     'Load SD LUT': ('加载 SD LUT', '載入 SD LUT'),
     'Use embedded LUT': ('使用内置 LUT', '使用內建 LUT'),
@@ -213,7 +221,7 @@ def row_code(functions, setup_object, entry_id, owned_pages, native=()):
                           for row, ident in enumerate(menu['ids']))
         menus += f'''native{number}: {c('r4',menu['object'])} cmp r0,r4; bne {following};
             ldrh r3,[r1,#24]; {matches} b restore;
-            fix{number}: {call(menu['select'])} {call('labels')}
+            fix{number}: {call(menu['select'])} {call(menu.get('labels','labels'))}
             ldr r0,[sp]; ldr r1,[r0,#40]; ldr r1,[r1,#12];
             movs r3,#28; mla r1,r4,r3,r1; str r1,[sp,#4]; b restore;'''
     first = 'native0' if native else 'owned'

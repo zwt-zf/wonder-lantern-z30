@@ -12,14 +12,16 @@ from .sound_ui import ui_code
 ROOT_ORDER = ('aspect', 'zebra', 'portrait', 'stamp', 'nef', 'bitrate', 'sound', 'modules')
 
 
-def add(plan, modules=False, bitrate=False, aspect=False, zebra=False, stamp=False, portrait=False, nef=False, wireless=False, aspect_trace=False, aspect_border=False, aspect_border_diagnostic=False, aspect_border_lease=False, aspect_mask=False, aspect_mask_trial=False, precapture_probe=False, lut_sd=False, lut_cube_text=None, lut_size=17):
+def add(plan, modules=False, bitrate=False, aspect=False, zebra=False, stamp=False, portrait=False, nef=False, wireless=False, aspect_trace=False, aspect_border=False, aspect_border_diagnostic=False, aspect_border_lease=False, aspect_mask=False, aspect_mask_trial=False, precapture_probe=False, lut_sd=False, lut_cube_text=None, lut_size=17, live_capture=False, live_red_button=False):
+    if live_capture and (bitrate or wireless or precapture_probe or lut_sd):
+        raise ValueError('Live capture trial uses the experimental menu slot')
     if lut_sd and (wireless or bitrate or precapture_probe):
         raise ValueError('SD LUT research menu requires the independent experimental page slot')
     if precapture_probe and (wireless or bitrate):
         raise ValueError('JPG capture probe needs the independent experimental page slot')
     if wireless and bitrate:
         raise ValueError('Wireless research menu and bitrate menu currently share one owned page slot')
-    bitrate = bitrate or wireless or precapture_probe or lut_sd
+    bitrate = bitrate or wireless or precapture_probe or lut_sd or live_capture
     im = plan.image
     if im.read(STATE_ANCHOR, 44) != bytes(44):
         raise ValueError('Sound state requires the unused stock page-zero slot')
@@ -51,7 +53,7 @@ def add(plan, modules=False, bitrate=False, aspect=False, zebra=False, stamp=Fal
         sizes.update(ensure=sizes['ensure'] + 128, getter=sizes['getter'] + 64,
                      route=sizes['route'] + 64, action=sizes['action'] + 128)
     # Research builds keep their single-purpose page inside the custom menu only.
-    native_menus = () if wireless or lut_sd or precapture_probe else tuple(
+    native_menus = () if wireless or lut_sd or precapture_probe or live_capture else tuple(
         menu for menu in NATIVE_MENUS if any(dict(aspect=aspect, zebra=zebra, portrait=portrait, stamp=stamp, bitrate=bitrate)[key] for key in menu[3]))
     if native_menus:
         sizes.update(row=768)
@@ -60,6 +62,8 @@ def add(plan, modules=False, bitrate=False, aspect=False, zebra=False, stamp=Fal
             sizes[f'init_{name}'] = 128
             # Builds without the portrait page keep their earlier layout byte for byte.
             sizes.update({f'direct_{key}': 96 for key in keys if key != 'portrait' or portrait})
+    if live_capture:
+        sizes.update(row=512, editor_select=128, editor_label=48)
     f = {name: plan.alloc(bytes(size)) for name, size in sizes.items()}
     from . import ui_text
     text_resources = ui_text.prepare(plan, f)
@@ -117,7 +121,9 @@ def add(plan, modules=False, bitrate=False, aspect=False, zebra=False, stamp=Fal
         register('modules', mh, 4, prefix='module', value_slot=mh.STATUS_SLOT,
                  prepare=lambda: mh.prepare(plan, f, text_resources))
     if bitrate:
-        if lut_sd:
+        if live_capture:
+            from . import live_capture as bu
+        elif lut_sd:
             from . import lut_ui as bu
         elif precapture_probe:
             from . import precapture_probe as bu
@@ -125,8 +131,9 @@ def add(plan, modules=False, bitrate=False, aspect=False, zebra=False, stamp=Fal
             from . import wireless_ui as bu
         else:
             from . import bitrate_ui as bu
-        video = register('bitrate', bu, 4 if wireless or lut_sd else 3, restore=('bitrate_restore',),
-                         **(dict(cube_text=lut_cube_text, size=lut_size) if lut_sd else {}))
+        video = register('bitrate', bu, bu.ROWS if live_capture else (4 if wireless or lut_sd else 3), restore=('bitrate_restore',),
+                         **(dict(cube_text=lut_cube_text, size=lut_size) if lut_sd else
+                            dict(red_button=True) if live_red_button else {}))
         video['default'] = video.get('default', 2)
     if aspect:
         from . import aspect_ui as au
@@ -188,7 +195,15 @@ def add(plan, modules=False, bitrate=False, aspect=False, zebra=False, stamp=Fal
     owned_pages = [PAGE_INDEX, FILES_INDEX, SWITCH_INDEX, POPUP_INDEX] + [page['index'] for page in pages]
     if grouped:
         owned_pages.append(SOUND_GROUP_INDEX)
-    codes['row'] = ui_text.row_code(f, SETUP_OBJECT, ENTRY_ID, owned_pages, native)
+    render_menus = list(native)
+    if live_capture:
+        from . import live_photo_editor
+        editor_id = next(native_ids)
+        used.add(editor_id)
+        by_key['bitrate']['editor_id'] = editor_id
+        render_menus.append(dict(object=live_photo_editor.PAGE, first_row=10, ids=(editor_id,),
+                                 select='editor_select', labels='editor_label'))
+    codes['row'] = ui_text.row_code(f, SETUP_OBJECT, ENTRY_ID, owned_pages, render_menus)
     for menu in native:
         # Stock menu leaves parent to the tab container, whose current child is the
         # menu the row was opened from, so back and a confirmed choice both return there.
@@ -343,6 +358,8 @@ def add(plan, modules=False, bitrate=False, aspect=False, zebra=False, stamp=Fal
                 value_slot = mh.STATUS_SLOT if i == 2 else mh.EMPTY_SLOT
             elif is_root or is_sound_group:
                 value_slot = value+i if i<2 else EMPTY_SLOT
+            elif live_capture and index == bu.PAGE_INDEX:
+                value_slot = bu.MARK_SLOTS[i]
             else:
                 value_slot = value+i
             struct.pack_into('<I', control, 20, value_slot)

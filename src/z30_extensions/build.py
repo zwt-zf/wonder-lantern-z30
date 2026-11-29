@@ -9,6 +9,8 @@ PRESETS = ('full', 'liveview-dual', 'shutter-sound', 'm900', 'mtp-fast', 'video-
            'bitrate-slowmo-uncap', 'aspect-profiles', 'photo-zebra', 'wifi-5ghz', 'date-stamp', 'portrait-ui',
            'nef-menu', 'nef-uncompressed', 'nef-compressed')
 LEGACY_PRESETS = ('modular',)
+# Source builds can compile the on-camera writer with the ARM toolchain.
+RESEARCH_PRESETS = ('live-photo',)
 FEATURE_ORDER = ('liveview-dual', 'm900', 'shutter-sound', 'mtp-fast', 'video-rot',
                  'bitrate-slowmo-uncap', 'aspect-profiles', 'photo-zebra', 'wifi-5ghz', 'date-stamp', 'portrait-ui',
                  'nef-menu', 'nef-uncompressed', 'nef-compressed')
@@ -25,7 +27,7 @@ def resolve_presets(preset='full'):
         raise ValueError('Select at least one feature preset')
     features = set()
     for name in selected:
-        if name not in PRESETS + LEGACY_PRESETS:
+        if name not in PRESETS + RESEARCH_PRESETS + LEGACY_PRESETS:
             raise ValueError(f'Unknown feature preset: {name}')
         if name == 'full':
             features.update(FULL_FEATURES)
@@ -38,18 +40,24 @@ def resolve_presets(preset='full'):
         features.discard('nef-menu')
     if sum(name in features for name in NEF_COMPRESSION_FEATURES) > 1:
         raise ValueError('Select only one NEF compression preset')
+    if {'live-photo', 'bitrate-slowmo-uncap'} <= features:
+        raise ValueError('live-photo and bitrate-slowmo-uncap use the same video menu page; select one')
     # These pages share the sound menu/state framework.
-    if any(f in features for f in ('bitrate-slowmo-uncap', 'aspect-profiles', 'photo-zebra', 'date-stamp', 'portrait-ui', 'nef-menu')):
+    if any(f in features for f in ('bitrate-slowmo-uncap', 'aspect-profiles', 'photo-zebra', 'date-stamp', 'portrait-ui', 'nef-menu', 'live-photo')):
         features.add('shutter-sound')
-    return list(dict.fromkeys(selected)), [f for f in FEATURE_ORDER if f in features]
+    return list(dict.fromkeys(selected)), [f for f in FEATURE_ORDER + RESEARCH_PRESETS if f in features]
 
 
 def build(source, preset='full', *, aspect_trace=False, aspect_border=False,
           aspect_border_diagnostic=False, aspect_border_lease=False,
-          aspect_mask=None, aspect_mask_trial=False, module_host=False, ptp_read=False):
+          aspect_mask=None, aspect_mask_trial=False, module_host=False, ptp_read=False, live_red_button=None):
     # module_host is a research option only: the SD module host is no longer a
     # patcher preset, but its tools still build it on top of the sound framework.
     selected, features = resolve_presets(preset)
+    if live_red_button is None:
+        live_red_button = 'live-photo' in features
+    if live_red_button and 'live-photo' not in features:
+        raise ValueError('The red-button trial requires the live-photo build')
     if module_host and 'shutter-sound' not in features:
         raise ValueError('The module host requires the shutter-sound framework')
     # Photo aspect and its live-view mask are one public preset. Historical
@@ -93,7 +101,8 @@ def build(source, preset='full', *, aspect_trace=False, aspect_border=False,
             nef='nef-menu' in features,
             aspect='aspect-profiles' in features, aspect_trace=aspect_trace, aspect_border=aspect_border,
             aspect_border_diagnostic=aspect_border_diagnostic,aspect_border_lease=aspect_border_lease,
-            aspect_mask=aspect_mask, aspect_mask_trial=aspect_mask_trial)
+            aspect_mask=aspect_mask, aspect_mask_trial=aspect_mask_trial, live_capture='live-photo' in features,
+            live_red_button=live_red_button)
     if 'mtp-fast' in features:
         from .features.mtp_fast import add
         add(plan)
@@ -122,6 +131,9 @@ def build(source, preset='full', *, aspect_trace=False, aspect_border=False,
     if 'nef-menu' in features:
         from .features.nef_menu import add
         add(plan)
+    if 'live-photo' in features:
+        from .features.live_quicktime import install_pair_writers
+        install_pair_writers(plan)
     if ptp_read:
         # Research only: read-only USB PTP 0x9FF1 ReadMemory for live readouts.
         from .features.ptp_read import add
@@ -133,5 +145,5 @@ def build(source, preset='full', *, aspect_trace=False, aspect_border=False,
     report['preset'] = selected[0] if len(selected) == 1 else selected
     report['selected_presets'] = selected
     report['enabled_features'] = features + (['module-host'] if module_host else []) + (['ptp-read-memory'] if ptp_read else [])
-    report['video_shutter_stock'] = True
+    report['video_shutter_stock'] = 'live-photo' not in features
     return output, report

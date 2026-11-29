@@ -3,10 +3,11 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from .build import build, PRESETS, resolve_presets
+from .build import build, PRESETS, RESEARCH_PRESETS, resolve_presets
 from .container import extract_eg, CONTAINER_SHA256
 
 PRESET_LABELS = {
+    'live-photo': '实况照片实验版，拍照模式按红键拍摄，可选 Android、iPhone 或双格式，在照片润饰菜单更换封面。需 ARM 工具链，待真机验证。',
     'full': '全部十二项功能，包含自定义画幅与半透明遮幅、胶片风格日期水印、竖拍显示和 NEF 压缩菜单',
     'liveview-dual': '直方图与水平仪同屏，新增全信息 DISP 页',
     'shutter-sound': '自定义电子快门声音',
@@ -28,7 +29,8 @@ PRESET_LABELS = {
 def choose_presets():
     """Read a runtime selection without changing firmware on the camera."""
     print('Select presets (combine numbers or names, separated by spaces or commas):')
-    for index, name in enumerate(PRESETS, 1):
+    options = PRESETS + RESEARCH_PRESETS
+    for index, name in enumerate(options, 1):
         print(f'  {index}. {name} — {PRESET_LABELS[name]}')
     while True:
         try:
@@ -36,7 +38,7 @@ def choose_presets():
         except (EOFError, KeyboardInterrupt):
             raise ValueError('Preset selection cancelled') from None
         tokens = answer.replace(',', ' ').split() if answer else ['full']
-        selected = [PRESETS[int(t) - 1] if t.isdigit() and 1 <= int(t) <= len(PRESETS)
+        selected = [options[int(t) - 1] if t.isdigit() and 1 <= int(t) <= len(options)
                     else t for t in tokens]
         try:
             return resolve_presets(selected)[0]
@@ -68,7 +70,7 @@ def build_to_files(source_path, selected, output_path, extracted_eg=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('feature', nargs='*', metavar='PRESET',
-                        help='Combine presets with spaces: ' + ', '.join(PRESETS) +
+                        help='Combine presets with spaces: ' + ', '.join(PRESETS + RESEARCH_PRESETS) +
                              '; full enables twelve features including wifi-5ghz (all valid profiles US/-1), date-stamp, portrait-ui and nef-menu; '
                              'nef-uncompressed and nef-compressed are optional, and replace the nef-menu inside full; '
                              'aspect-profiles includes a translucent live-view mask; '
