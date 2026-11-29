@@ -72,7 +72,7 @@ class Context:
             raise ValueError('Fixture only sets scalar 32-bit properties')
         self.u.mem_write(storage, struct.pack('<I', value & 0xFFFFFFFF))
 
-    def call(self, address, args=(), limit=3000000):
+    def call(self, address, args=(), limit=3000000, *, timeout_seconds=30):
         u = self.u
         registers = (UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R7,
                      UC_ARM_REG_R8, UC_ARM_REG_R9, UC_ARM_REG_R10, UC_ARM_REG_R11)
@@ -82,7 +82,7 @@ class Context:
             u.reg_write(register, value)
         u.reg_write(UC_ARM_REG_SP, STACK + 0xF0000)
         u.reg_write(UC_ARM_REG_LR, STOP | 1)
-        u.emu_start(address | 1, STOP, timeout=30000000, count=limit)
+        u.emu_start(address | 1, STOP, timeout=timeout_seconds*1000000, count=limit)
         if u.reg_read(UC_ARM_REG_PC) != STOP:
             raise ValueError(f'Function did not return at {u.reg_read(UC_ARM_REG_PC):#x}')
         if [u.reg_read(register) for register in registers] != saved or u.reg_read(UC_ARM_REG_SP) != STACK + 0xF0000:

@@ -61,11 +61,12 @@ class Writer:
         cpu.reg_write(UC_ARM_REG_R0, status)
         cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
 
-    def run(self, cover, movie, destination, *, read_limit=BUFFER_SIZE, write_limit=BUFFER_SIZE, failure_at=None):
+    def run(self, cover, movie, destination, *, read_limit=BUFFER_SIZE, write_limit=BUFFER_SIZE, failure_at=None,
+            limit=3000000):
         self.files = {3:cover, 4:movie, 5:destination}
         self.read_limit, self.write_limit = read_limit, write_limit
         self.failure_at, self.transfers = failure_at, 0
-        return self.guest.call(self.entry, (3,4,5,self.scratch))
+        return self.guest.call(self.entry, (3,4,5,self.scratch),limit=limit)
 
 
 def export_huawei(stock, image, report, photo, clip, output):
@@ -73,7 +74,8 @@ def export_huawei(stock, image, report, photo, clip, output):
     # The owning simulation publishes its entire staging directory only
     # after the native writer, modelled destination close and validation pass.
     with photo.open('rb') as jpeg, clip.open('rb') as movie, output.open('xb') as destination:
-        if writer.run(jpeg, movie, destination) != 1:
+        size=photo.stat().st_size+clip.stat().st_size
+        if writer.run(jpeg, movie, destination,limit=3000000+size) != 1:
             raise ValueError('Firmware Huawei export failed')
     return writer.transfers
 

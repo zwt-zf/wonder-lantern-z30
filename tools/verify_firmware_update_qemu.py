@@ -602,6 +602,16 @@ def player_observer(events):
     return tuple(stages),observe
 
 
+def movie_display_verdict(stages,movie):
+    checked=None
+    for hit in stages:
+        if hit['stage']=='metadata_flags_check':
+            checked=hit['file']
+        elif hit['stage']=='display_allowed' and checked==hex(movie):
+            return bool(int(hit['r0'],16))
+    return None
+
+
 def inspect_stock_photo(session, photo_id,asset='photo'):
     """Request the indexed item from stock Retouch and record what the player accepted."""
     def call(address, args=()):
@@ -633,6 +643,8 @@ def inspect_stock_photo(session, photo_id,asset='photo'):
                     if b'Z30_LAB_UNMODELED' in line:
                         evidence['emulator_stop']=line.decode('ascii',errors='replace').strip()
                         break
+        if asset=='movie':
+            evidence['display_allowed']=movie_display_verdict(evidence['stages'],photo_id)
         report.write_text(json.dumps(evidence, indent=2), encoding='utf-8')
     session.run_for(2)
     evidence.update(selected=hex(call(0x10465984, [0x3d10])), page=hex(call(0x1046109a)))
@@ -661,7 +673,7 @@ def indexed_movie(s,movie_path):
 
 
 def verify_editor_retry(s, report, photo_id, movie_path, *, from_card=False,writer_reference=None,
-                        expected_format=258):
+                        expected_format=258,observe_player=False):
     """Use the guest's Retouch control with a seeded take or a cold card."""
     live = report['features']['live_capture_trial']
     functions = report['features']['shutter_sound']['functions']
@@ -691,6 +703,39 @@ def verify_editor_retry(s, report, photo_id, movie_path, *, from_card=False,writ
     if call(0x10465984,[prop]) != photo_id:
         raise ValueError('Starting photo selection failed')
     action = int(editor['action'],16)
+    if observe_player:
+        evidence=dict(association='modeled warm capture',photo=hex(photo_id),movie=hex(movie_id),
+                      row_invoked=False,selected_movie=False,refresh_requested=False,stages=[])
+        stages,player_event=player_observer(evidence['stages'])
+        def observe(remote,regs):
+            pc=int(regs['r15'],16)
+            if pc==action:
+                evidence['row_invoked']=True
+            elif pc==0x10465990 and int(regs['r0'],16)==prop and int(regs['r1'],16)==movie_id:
+                evidence['selected_movie']=True
+            elif pc==0x1051d0d4:
+                evidence['refresh_requested']=True
+            elif pc in stages:
+                return player_event(remote,regs)
+            return {}
+        points=(action,0x10465990,0x1051d0d4,*stages)
+        log=s.out/'devices.log'
+        start=log.stat().st_size
+        try:
+            for pc,args in ((0x103ce96e,[0x256]),(0x1046109a,[])):
+                s.input(pc,args,seconds=90,observe=points,capture=observe)
+            evidence['page_after']=hex(call(0x1046109a))
+        finally:
+            with log.open('rb') as stream:
+                stream.seek(start)
+                stop=next((line for line in stream if b'Z30_LAB_UNMODELED' in line),None)
+            if stop:
+                evidence['emulator_stop']=stop.decode('ascii',errors='replace').strip()
+            evidence['display_allowed']=movie_display_verdict(evidence['stages'],movie_id)
+            (s.out/'editor-player.json').write_text(json.dumps(evidence,indent=2))
+        if not all(evidence[key] for key in ('row_invoked','selected_movie','refresh_requested')):
+            raise RuntimeError('The cover row did not send this movie to the player')
+        return evidence
     if from_card:
         take = word(state+live['take_record_offset'])
         if take or not live.get('persistent_link'):
@@ -829,7 +874,7 @@ def main(argv=None):
     p.add_argument('--playback-reference', type=Path, help='Compare the full stock file read with this local JPEG')
     p.add_argument('--inspect-stock-photo', action='store_true',
                    help='Select an indexed JPEG from stock Retouch and capture the result; optionally run the physical key test first')
-    p.add_argument('--inspect-player-movie',help='Request the indexed MP4 or MOV directly from Retouch as a player control')
+    p.add_argument('--inspect-player-movie',help='Observe the indexed movie in stock playback, or open it through the Live row with --photo-editor and a modeled capture association')
     p.add_argument('--playback-from-liveview', action='store_true',
                    help='Start the stock playback test from the emulator shooting UI fixture instead of My Menu')
     p.add_argument('--prepare-playback-card', action='store_true',
@@ -852,6 +897,8 @@ def main(argv=None):
     a = p.parse_args(argv)
     if a.editor_exit_inputs and not a.photo_editor:
         p.error('--editor-exit-inputs requires --photo-editor')
+    if a.inspect_player_movie and (a.editor_retry_movie or a.editor_exit_inputs):
+        p.error('Run the player observation separately from editor retry and exit tests')
     if a.inspect_player_movie and (not a.index_playback_card or not re.fullmatch(
             r'A:\\DCIM\\[0-9]{3}[A-Z0-9_]{5}\\[A-Z0-9_]{4}[0-9]{4}\.(MP4|MOV)',a.inspect_player_movie)):
         p.error('--inspect-player-movie requires --index-playback-card and a DCF movie path')
@@ -975,7 +1022,7 @@ def main(argv=None):
                                           not file_result['dcf_path_matches']):
                 raise RuntimeError('Stock album could not index and resolve the expected JPEG')
             return file_result
-        if a.inspect_player_movie:
+        if a.inspect_player_movie and not a.photo_editor:
             verify_card_file()
             inspect_stock_photo(s,indexed_movie(s,a.inspect_player_movie),'movie')
             return
@@ -1148,11 +1195,12 @@ def main(argv=None):
             else:
                 raise ValueError('Live cover did not receive focus')
             s.frame('02-live-cover')
-            if a.editor_retry_movie:
+            if a.editor_retry_movie or a.inspect_player_movie:
                 photo = verify_card_file()
-                edit_result=verify_editor_retry(s,report,int(photo['photo_id'],16),a.editor_retry_movie,
+                edit_result=verify_editor_retry(s,report,int(photo['photo_id'],16),a.editor_retry_movie or a.inspect_player_movie,
                                     from_card=a.editor_from_card,writer_reference=a.card_writer_reference,
-                                    expected_format=258 if a.editor_packed_format is None else a.editor_packed_format)
+                                    expected_format=258 if a.editor_packed_format is None else a.editor_packed_format,
+                                    observe_player=bool(a.inspect_player_movie))
             if a.editor_exit_inputs:
                 if not report['features']['live_capture_trial'].get('cover_cancel_inputs'):
                     raise ValueError('This image does not implement cancellation via the body controls')

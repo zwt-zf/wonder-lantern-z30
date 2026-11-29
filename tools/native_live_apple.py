@@ -38,7 +38,11 @@ def export_pair(stock,image,report,photo,clip,directory,timestamp,frame_index):
     with (photo.open('rb') as jpeg, clip.open('rb') as movie,
           (directory/'Z30.jpg').open('xb') as cover, (directory/'Z30.mov').open('xb') as motion):
         writer.files = {3:jpeg,4:movie,5:cover,6:motion}
-        if writer.guest.call(int(writer.entries['live_pair'],16),(job,writer.scratch),limit=18000000) != 1:
+        # The target hashes every byte of both sources before streaming the
+        # paired outputs. A real camera file can be much larger than a fixture.
+        size=photo.stat().st_size+clip.stat().st_size
+        if writer.guest.call(int(writer.entries['live_pair'],16),(job,writer.scratch),
+                             limit=18000000+256*size,timeout_seconds=180) != 1:
             raise ValueError('Embedded pair writer rejected the selected inputs')
         for stream in (jpeg,movie):
             stream.seek(0)
