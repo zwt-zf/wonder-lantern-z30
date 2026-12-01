@@ -1,16 +1,17 @@
 --- a/hw/arm/nikon-z30-display.c
 +++ b/hw/arm/nikon-z30-display.c
-@@ -73,6 +73,9 @@
+@@ -73,6 +73,10 @@
      uint32_t driver_control[3];
      bool recovery_profile;
      bool jpeg_setup;
 +    bool avc_control_test;
 +    uint32_t avc_control;
 +    uint32_t avc_reset;
++    uint32_t avc_input_base[2];
      bool jpeg_header_test;
      bool jpeg_pixel_test;
      bool jpeg_transfer_rows_test;
-@@ -3378,11 +3381,40 @@
+@@ -3378,11 +3382,69 @@
      return true;
  }
 
@@ -26,9 +27,32 @@
 +    case 0x240704fc:
 +        s->avc_reset = value;
 +        break;
++    case 0x24070490:
++    case 0x24070498:
++        s->avc_input_base[(addr - 0x24070490) / 8] = value;
++        break;
++    /* C1.20 submits decoder workspace and picture-buffer configuration.
++     * The two ring bases above are polled for bit 0 following their writes.
++     * These setup writes alone do not deliver a decoded picture. */
++    case 0x24070400:
++    case 0x24070404:
++    case 0x24070438:
++    case 0x2407043c:
++    case 0x24070440:
++    case 0x24070454:
++    case 0x24070464:
++    case 0x24070494:
++    case 0x2407049c:
++    case 0x240704a0:
++    case 0x240704a4:
++    case 0x240704d4:
++    case 0x24070d00:
++    case 0x24070d1c:
++    case 0x24070f14:
++    case 0x24070f18:
++    case 0x24070f1c:
 +    case 0x24070c00:
 +    case 0x24070c24:
-+        /* Setup strobes. Only observe the writes, without claiming completion. */
 +        break;
 +    default:
 +        return false;
@@ -43,15 +67,21 @@
      int index = z30_early_index(addr);
      uint64_t fill_value = 0;
 +    if (s->avc_control_test && size == 4 &&
-+        (addr == 0x240704f0 || addr == 0x240704fc)) {
-+        uint32_t value = addr == 0x240704f0 ? s->avc_control : s->avc_reset;
++        (addr == 0x24070490 || addr == 0x24070498 ||
++         addr == 0x240704f0 || addr == 0x240704fc)) {
++        uint32_t value;
++        if (addr < 0x240704f0) {
++            value = s->avc_input_base[(addr - 0x24070490) / 8];
++        } else {
++            value = addr == 0x240704f0 ? s->avc_control : s->avc_reset;
++        }
 +        fprintf(stderr, "Z30_AVC_SETUP R %08x %08x\n", (uint32_t)addr, value);
 +        return value;
 +    }
      if (z30_jpeg_setup_access(s, addr, size, false, &fill_value)) { return fill_value; }
      if (z30_exmcu_access(s, addr, size, false, &fill_value)) { return fill_value; }
      if (z30_capture_control_access(s, addr, size, false, &fill_value)) { return fill_value; }
-@@ -3487,6 +3519,7 @@
+@@ -3487,6 +3549,7 @@
  static void z30_unknown_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
  {
      Z30LabState *s = opaque;
@@ -59,7 +89,7 @@
      if (z30_jpeg_setup_access(s, addr, size, true, &value)) { return; }
      if (z30_capture_control_access(s, addr, size, true, &value)) { return; }
      if (z30_exmcu_access(s, addr, size, true, &value)) { return; }
-@@ -3722,6 +3755,7 @@
+@@ -3722,6 +3785,7 @@
          s->image_process_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_image_process_tick, s);
          s->image_drain_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_image_drain_tick, s);
          s->mvd_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_mvd_complete, s);

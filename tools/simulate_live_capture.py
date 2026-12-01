@@ -20,7 +20,7 @@ from native_live_export import export_huawei
 from native_live_playback import CardItem, PlaybackCard
 from native_runtime import Context, read_live_image
 from z30_extensions import live_preferences
-from z30_extensions.live_photo_layout import box, children
+from z30_extensions.live_photo_layout import box, children, one, words
 from z30_extensions.platform.z30_120 import StockImage
 
 FPS = 30
@@ -94,6 +94,53 @@ def read_live_build(path, stock):
     return image, report
 
 
+def camera_movie_chunks(path, header, file_type):
+    """Group encoded samples into contiguous chunks and index their new positions."""
+    payload = bytearray()
+    tables = {}
+    # The C1.20 decoder reads a group of pictures on its first transfer.
+    # Keep both the original decode order and the sample timing tables.
+    for handler, stream_type, per_chunk in ((b'vide', 'video', 15), (b'soun', 'audio', 24)):
+        offsets, runs = [], []
+        with av.open(str(path)) as movie:
+            stream = next(s for s in movie.streams if s.type == stream_type)
+            count = 0
+            for packet in movie.demux(stream):
+                if not packet.size:
+                    continue
+                if count % per_chunk == 0:
+                    offsets.append(len(payload))
+                payload.extend(bytes(packet))
+                count += 1
+        if not count:
+            raise ValueError(f'Empty virtual camera {stream_type} track')
+        runs.append((1, min(per_chunk, count), 1))
+        if count > per_chunk and count % per_chunk:
+            runs.append((len(offsets), count % per_chunk, 1))
+        tables[handler] = offsets, runs
+
+    def rebuild(data, handler, base):
+        parts = []
+        for kind, value in children(data):
+            if kind == b'trak':
+                track_type = one(one(value, b'mdia'), b'hdlr')[8:12]
+                value = rebuild(value, track_type, base)
+            elif kind in (b'mdia', b'minf', b'stbl'):
+                value = rebuild(value, handler, base)
+            elif kind == b'stsc':
+                _, runs = tables[handler]
+                value = words(0, len(runs)) + b''.join(words(*run) for run in runs)
+            elif kind in (b'stco', b'co64'):
+                offsets, _ = tables[handler]
+                kind = b'co64'
+                value = words(0, len(offsets)) + b''.join(struct.pack('>Q', base + n) for n in offsets)
+            parts.append(box(kind, value))
+        return b''.join(parts)
+
+    base = len(file_type) + len(rebuild(header, None, 0)) + 16  # moov and mdat headers
+    return file_type + box(b'moov', rebuild(header, None, base)) + box(b'mdat', payload)
+
+
 def add_camera_movie_preview(path):
     """Add the Z30 playback metadata to a movie closed by the virtual sensor."""
     with av.open(str(path)) as movie:
@@ -140,15 +187,11 @@ def add_camera_movie_preview(path):
     atoms = list(children(path.read_bytes()))
     if [kind for kind, _ in atoms] != [b'ftyp', b'free', b'mdat', b'moov']:
         raise ValueError('Expected the virtual recorder to write the movie header after its samples')
-    (kind, old_type), (_, free), (_, media), (_, header) = atoms
-    file_type = box(kind, b'mp42\0\0\0\x01mp42avc1niko')
-    free_size = len(old_type) + 8 + len(free) - len(file_type)
-    if free_size < 0:
-        raise ValueError('Insufficient space for the simulated movie file type')
-    # Preserve the position of mdat and every sample offset in both tracks.
+    header = atoms[-1][1]
+    file_type = box(b'ftyp', b'mp42\0\0\0\x01mp42avc1niko')
     header = b''.join(box(k, v) for k, v in children(header) if k != b'udta')
     header += box(b'udta', box(b'NCDT', directory))
-    path.write_bytes(file_type + box(b'free', bytes(free_size)) + box(b'mdat', media) + box(b'moov', header))
+    path.write_bytes(camera_movie_chunks(path, header, file_type))
 
 
 class VirtualCamera:
@@ -190,12 +233,16 @@ class VirtualCamera:
             self.video = self.container.add_stream('libx264', rate=self.fps)
             self.video.width, self.video.height = self.frame_size
             self.video.pix_fmt = 'yuv420p'
+            # Each Z30 sample starts with an access-unit delimiter followed by
+            # one picture slice. The virtual encoder also emits a build-info SEI.
+            self.video.options = {'x264-params': 'aud=1:slices=1:bframes=2:b-pyramid=none'}
+            self.video.codec_context.thread_count = 1
+            self.picture_units = av.bitstream.BitStreamFilterContext('filter_units=remove_types=6', 'h264')
             self.audio = self.container.add_stream('aac', rate=RATE)
             self.audio.layout = 'mono'
             self.events.append(dict(event='start', time_ms=0))
         elif request == 5 and self.container is not None:
-            for packet in self.video.encode():
-                self.container.mux(packet)
+            self.write_video(None)
             for packet in self.audio.encode():
                 self.container.mux(packet)
             self.container.close()
@@ -204,6 +251,12 @@ class VirtualCamera:
             self.events.append(dict(event='stop', time_ms=self.elapsed_ms))
         else:
             raise ValueError(f'Unexpected recording request {request}')
+
+    def write_video(self, frame):
+        for packet in self.video.encode(frame):
+            for picture in self.picture_units.filter(packet):
+                picture.stream = self.video
+                self.container.mux(picture)
 
     def advance(self, milliseconds):
         if self.container is None:
@@ -219,8 +272,7 @@ class VirtualCamera:
                 self.events.append(dict(event='photo exposure',frame=self.frames,time_ms=float(self.frames*1000/self.fps)))
             frame = av.VideoFrame.from_image(exposure)
             frame.pts, frame.time_base = self.frames, 1/self.fps
-            for packet in self.video.encode(frame):
-                self.container.mux(packet)
+            self.write_video(frame)
             self.frames += 1
         count = self.elapsed_ms * RATE // 1000 - first_sample
         wave = array('h', (round(1600 * math.sin(2*math.pi*330*i/RATE))

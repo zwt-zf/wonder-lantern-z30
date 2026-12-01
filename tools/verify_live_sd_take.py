@@ -6,6 +6,7 @@ import json
 import struct
 import sys
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path, PureWindowsPath
 
 
@@ -21,7 +22,7 @@ def simulate(args):
     from live_button_card import MOVIE, PHOTO, ShutterSensor, scan_body_key, compare_playback_key, verify_cover_edit, recorder_key
     from native_live_auto import CoverCardService
     from native_live_playback import PlaybackCard
-    from simulate_live_capture import VirtualCamera
+    from simulate_live_capture import FRAME_SIZES, VirtualCamera
     from live_media_checks import check_android, media_fingerprint, verify_pair
     from live_photo_export import read_clip, match_camera_cover
     from unicorn import UC_HOOK_CODE
@@ -92,7 +93,9 @@ def simulate(args):
     g = fresh_menu({r'A:\Z30\WL.PATCH':blob})
     u = g.u
     args.output.mkdir(parents=True, exist_ok=False)
-    media = VirtualCamera(args.output)
+    frame_size = FRAME_SIZES[args.video_size]
+    media = VirtualCamera(args.output, fps=Fraction(30000,1001) if args.video_size == '1080p' else 30,
+                          frame_size=frame_size)
     active_media = media
     sensor = ShutterSensor(g)
     slot_table, = g.stock.words(0x1006143c,1)
@@ -347,7 +350,7 @@ def simulate(args):
         second_photo = replace(PHOTO,number=PHOTO.number+2)
         second_dir = args.output/'second'
         second_dir.mkdir()
-        active_media = VirtualCamera(second_dir,fps=24)
+        active_media = VirtualCamera(second_dir, fps=24, frame_size=frame_size)
         sensor.reset()
         sensor.photo_key = second_photo.key
         recorder_key(g,second_movie.key)
@@ -429,6 +432,8 @@ if __name__ == '__main__':
     parser.add_argument('--check-queued-playback',action='store_true',
                         help='Also require older cards to yield a queued capture to playback')
     parser.add_argument('--format',choices=('android','iphone','both'),default='both')
+    parser.add_argument('--video-size', choices=('360p','1080p'), default='360p',
+                        help='Run both takes at this resolution (1080p uses 30000/1001 fps for the first take)')
     parser.add_argument('--timing',choices=('normal','shutter-deadline','stop-deadline','stop-timeout'),
                         default='normal',help='Exercise recorder or shutter timing and retry a rejected start')
     args = parser.parse_args()

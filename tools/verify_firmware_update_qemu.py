@@ -1191,6 +1191,8 @@ def main(argv=None):
     p.add_argument('--start-editor-movie', action='store_true',
                    help='Press OK on the verified linked preview and require the stock playback page')
     p.add_argument('--inspect-player-movie',help='Observe the indexed movie in stock playback, or open it through the Live row with --photo-editor and a modeled capture association')
+    p.add_argument('--avc-input-reference', type=Path,
+                   help='Open the indexed short film and compare two pictures decoded from guest RAM with the local MP4')
     p.add_argument('--playback-from-liveview', action='store_true',
                    help='Start the stock playback test from the emulator shooting UI fixture instead of My Menu')
     p.add_argument('--prepare-playback-card','--mount-card', action='store_true',
@@ -1246,6 +1248,10 @@ def main(argv=None):
                                 not Path(a.playback_neighbor[1]).is_file()):
         p.error('--playback-neighbor requires a standalone screen comparison and a second local JPEG')
     editor_from_preview = a.photo_editor and a.open_playback_retouch
+    if a.avc_input_reference and not (a.avc_input_reference.is_file() and (
+            (a.inspect_player_movie and not a.photo_editor)
+            or (editor_from_preview and a.editor_movie_screen_reference and not a.start_editor_movie))):
+        p.error('--avc-input-reference needs a local movie and either standalone --inspect-player-movie or a verified editor preview')
     if a.editor_movie_screen_reference and not (editor_from_preview and a.editor_from_card
                                                and a.editor_movie_screen_reference.is_file()):
         p.error('--editor-movie-screen-reference needs a local reference and the on-card editor from photo preview')
@@ -1267,8 +1273,8 @@ def main(argv=None):
         p.error('--playback-reference requires a readable local file and --playback-file')
     if a.prepare_playback_card and not a.sd_image:
         p.error('--mount-card requires --sd-image')
-    if a.index_playback_card and not (a.prepare_playback_card and a.playback_file):
-        p.error('--index-playback-card requires --mount-card and --playback-file')
+    if a.index_playback_card and not (a.prepare_playback_card and (a.playback_file or a.avc_input_reference)):
+        p.error('--index-playback-card requires --mount-card with a photo or decoder input to inspect')
     if a.playback_file and (not a.sd_image or not (a.playback_key_probe or a.inspect_stock_photo or a.stock_video_start or a.editor_retry_movie or a.photo_button_fixture or a.publication_reference or a.inspect_player_movie) or
                             not re.fullmatch(r'A:\\DCIM\\[0-9]{3}[A-Z0-9_]{5}\\[A-Z0-9_]{4}[0-9]{4}\.JPG', a.playback_file)):
         p.error('--playback-file requires a DCF JPEG path, --sd-image, and a playback, editor retry or stock video start probe')
@@ -1297,6 +1303,9 @@ def main(argv=None):
     from display_session import Session
 
     device_options = None
+    if a.avc_input_reference:
+        device_options = {k: '1' for k in ('Z30_AVC_PLAYBACK_TEST', 'Z30_ISP_BOUNDARY_TEST',
+                          'Z30_JPEG_TRANSFER_ROWS_TEST', 'Z30_LCD_SCANOUT_TEST')}
     if a.assisted_capture_start:
         # The no-lens sensor peer and timing inputs from the emulator's capture_start.py.
         device_options = {name: '1' for name in (
@@ -1353,7 +1362,7 @@ def main(argv=None):
             if a.index_playback_card:
                 # C 1.20 volume zero, refresh the catalog and inspect DCIM.
                 # The stock service receives no filenames or prebuilt index.
-                if a.check_playback_i_menu:
+                if a.check_playback_i_menu or a.avc_input_reference:
                     # The card worker owns the volume lock. Calling its indexing
                     # routine directly leaves the upload-list query in the i menu waiting.
                     s.input(0x1026f476, [1])
@@ -1380,8 +1389,15 @@ def main(argv=None):
                     raise RuntimeError('Stock album could not index and resolve the expected JPEG')
             return file_result
         if a.inspect_player_movie and not a.photo_editor:
-            verify_card_file()
-            inspect_stock_photo(s,indexed_movie(s,a.inspect_player_movie),'movie')
+            if a.playback_file:
+                verify_card_file()
+            movie = indexed_movie(s, a.inspect_player_movie)
+            inspect_stock_photo(s, movie, 'movie')
+            if a.avc_input_reference:
+                from verify_avc_playback_input import inspect_avc_input
+                if active() != 0xc183f494 or int(s.input(0x10465984, [0x3d10])['registers']['r0'], 16) != movie:
+                    raise ValueError('The stock player did not select the requested short film')
+                inspect_avc_input(s, a.avc_input_reference)
             return
         if a.publication_reference:
             from qemu_live_card import verify_publication,verify_menu_change
@@ -1584,6 +1600,9 @@ def main(argv=None):
                     comparison=compare_playback_screen(s.out/'linked-movie-preview.png',a.editor_movie_screen_reference,
                                                        movie_preview=True)
                     (s.out/'linked-movie-preview.json').write_text(json.dumps(comparison,indent=2),encoding='utf-8')
+                    if a.avc_input_reference:
+                        from verify_avc_playback_input import inspect_avc_input
+                        inspect_avc_input(s, a.avc_input_reference)
                     if a.start_editor_movie:
                         s.input(0x103ce96e, [0x25b])
                         s.run_for(0.35)
