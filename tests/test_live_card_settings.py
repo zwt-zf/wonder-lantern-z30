@@ -84,6 +84,7 @@ class LiveSettingsTests(unittest.TestCase):
         files = {}
         self.boot(files)
         self.assertEqual(self.setting(live.worker.ARM), 0)
+        self.choose(0)
         for row, name in enumerate(live_preferences.FORMATS, 1):
             self.choose(row)
             self.assertEqual(self.events[-1], 'return')
@@ -92,15 +93,18 @@ class LiveSettingsTests(unittest.TestCase):
             self.assertEqual(self.setting(live.worker.ARM), 2)
             self.assertEqual(self.setting(live.COMMITTED), 256+row-1)
         self.assertEqual(self.events.count('start'), 1)
-        self.choose(0)
-        self.assertEqual(self.setting(live.worker.ARM), 0)
         self.boot(files)
         self.assertEqual(self.setting(live.FORMAT), 2)
+        self.assertEqual(self.setting(live.worker.ARM), 2)
+        self.choose(0)
+        self.boot(files)
         self.assertEqual(self.setting(live.worker.ARM), 0)
+        self.assertEqual(self.setting(live.FORMAT), 2)
         self.assertFalse(self.g.opened)
 
     def test_short_write_retains_current_capture_choice(self):
         self.boot({})
+        self.choose(0)
         self.choose(2)
         self.g.short_write = True
         self.choose(3)
@@ -114,10 +118,22 @@ class LiveSettingsTests(unittest.TestCase):
         files = {}
         self.boot(files)
         self.movie_type(0)
-        self.choose(1)
+        self.choose(0)
         self.assertEqual(self.events, ['file type'])
         self.assertEqual(files, {})
         self.assertEqual(self.setting(live.worker.ARM), 0)
+
+    def test_old_card_keeps_format_and_stock_button(self):
+        magic = live_preferences.MAGIC
+        path = 'A:\\' + live_preferences.FILENAME
+        files = {path: struct.pack('<4I',magic,1,2,~(magic ^ 1 ^ 2) & 0xffffffff)}
+        self.boot(files)
+        self.assertEqual(self.setting(live.FORMAT),2)
+        self.assertEqual(self.setting(live.BUTTON_ROLE),0)
+        self.choose(1)
+        self.assertEqual(self.setting(live.worker.ARM),0)
+        self.assertEqual(self.events,['return'])
+        self.assertEqual(live_preferences.decode(files[path]),('android','huawei'))
 
     def test_first_start_failure_leaves_saved_format_untouched(self):
         files = {}
@@ -127,7 +143,7 @@ class LiveSettingsTests(unittest.TestCase):
         for failure in ('event', 'register', 'start'):
             with self.subTest(failure=failure):
                 self.boot(files, fail_at=failure)
-                self.choose(3)
+                self.choose(0)
                 self.assertEqual(self.events[-1], 'error')
                 self.assertNotIn('return', self.events)
                 self.assertEqual(files, saved)
@@ -138,12 +154,13 @@ class LiveSettingsTests(unittest.TestCase):
     def test_retry_after_first_save_fails(self):
         files = {}
         self.boot(files, short_write=True)
-        self.choose(3)
+        self.choose(0)
         self.assertEqual(self.events, ['start', 'error'])
         self.assertEqual(self.setting(live.worker.ARM), 0)
         self.g.short_write = False
+        self.choose(0)
         self.choose(2)
-        self.assertEqual(self.events, ['start', 'error', 'return'])
+        self.assertEqual(self.events, ['start', 'error', 'return', 'return'])
         self.assertEqual(self.setting(live.worker.ARM), 2)
         self.assertEqual(self.setting(live.COMMITTED), 257)
         record, = files.values()

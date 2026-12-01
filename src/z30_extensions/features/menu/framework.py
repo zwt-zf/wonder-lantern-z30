@@ -273,7 +273,7 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
                  prepare=lambda: mh.prepare(plan, f, text_resources))
     if live_photo:
         register('live_photo', live_capture, live_capture.ROWS, prefix='bitrate',
-                 restore=('bitrate_restore',), red_button=True)
+                 restore=('bitrate_restore','live_restore_role'), red_button=True)
     if bitrate:
         if lut_sd:
             from ..lut import ui as bu

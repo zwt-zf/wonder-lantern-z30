@@ -15,6 +15,10 @@ TRANSLATIONS = {
     'Off': ('关闭', '關閉'),
     'Both': ('双格式', '雙格式'),
     'Select Live cover': ('选择实况封面', '選擇實況封面'),
+    'Red button': ('红键用途', '紅鍵用途'),
+    'Show/hide icons': ('显示/隐藏图标', '顯示/隱藏圖示'),
+    'Record Live photo': ('录制实况', '錄製實況'),
+    'Selected': ('已选', '已選'),
 }
 
 PAGE_INDEX = 960
@@ -28,7 +32,8 @@ EDITOR_SLOT = MARK_SLOT + ROWS
 CURRENT_SLOT = EDITOR_SLOT + 1
 REPEAT_ROW = 3
 FORMAT, LAYOUT, FD = worker.TOTAL, worker.TOTAL + 4, 4
-FRAME_SAVE = LAYOUT + 4
+BUTTON_ROLE, BUTTON_HELD = LAYOUT + 4, LAYOUT + 8
+FRAME_SAVE = BUTTON_HELD + 4
 TAKE = FRAME_SAVE + live_frame_save.SLOT_SIZE  # sequence, movie key and packed preferences
 COMMITTED, AT_TRIGGER = TAKE + 12, TAKE + 16
 CARD_EPOCH, TRIGGER_EPOCH, TAKE_EPOCH = TAKE + 20, TAKE + 24, TAKE + 28
@@ -68,6 +73,8 @@ def prepare(plan, f, resources, allocation_size, red_button=False):
         sizes['shutter_' + name] = sizes['live_' + name]
     for source in ('shutter','playback'):
         sizes.update({source+'_'+k:v for k,v in live_pair_task.SIZES.items()})
+    if red_button:
+        sizes.update(live_route=384, live_restore_role=128, live_sync_key=96)
     for name, size in sizes.items():
         f[name] = plan.alloc(bytes(size))
     if red_button:
@@ -94,7 +101,8 @@ def prepare(plan, f, resources, allocation_size, red_button=False):
     path = plan.alloc(('A:\\' + live_preferences.FILENAME).encode('ascii') + b'\0')
     settings = settings_code(f, path, state_get='live_state', close='live_close',
                              magic=live_preferences.MAGIC, enabled_offset=LAYOUT, selected_offset=FORMAT,
-                             fd_offset=FD, selected_max=2, load_sound=False, restore_enabled=True, enabled_default=1)
+                             fd_offset=FD, selected_max=2, load_sound=False, restore_enabled=True, enabled_default=1,
+                             flag_offset=BUTTON_ROLE if red_button else None)
     codes = dict(
         bitrate_restore=settings['restore_settings'], live_save=settings['save_settings'], live_close=settings['settings_close'],
         bitrate_labels=f"""push {{r4,lr}};
@@ -144,25 +152,60 @@ def prepare(plan, f, resources, allocation_size, red_button=False):
             push {{r3,r12}};{invoke(CONSTRUCTOR)}ldr r12,[sp,#4];add sp,#8;
             {constant('lr',SITE+7)}ldr r2,[r5,#8];""")
     if red_button:
-        choices = [off, *formats]
-        table = plan.alloc(struct.pack('<4I', *choices))
+        # Keep raw switch snapshots intact. Filter only the words sent to
+        # the stock SW1 constructor for a press owned by Live.
+        codes['live_keys'] = f"""push {{r0-r4,r7,r12,lr}};mrs r7,apsr;
+            {call('live_state')}cmp r0,#0;beq forward;
+            {call('live_route')}cmp r0,#0;beq forward;
+            ldr r1,[r4,#4];bic r1,r1,#{REC};str r1,[sp,#4];
+            ldr r2,[sp,#8];bic r2,r2,#{REC};str r2,[sp,#8];b construct;
+            forward:ldr r1,[r4,#4];str r1,[sp,#4];construct:msr apsr_nzcvq,r7;
+            pop {{r0-r4,r7,r12,lr}};push {{r3,r12}};{invoke(CONSTRUCTOR)}
+            ldr r12,[sp,#4];add sp,#8;{constant('lr',SITE+7)}ldr r2,[r5,#8];"""
+        from .card.ready_banner import VIEW_KIND, UI_SERVICE_PHASE, OVERLAY_BUSY
+        codes['live_route'] = f"""push {{r6-r8,lr}};mov r6,r0;ldr r1,[r4,#4];ldr r2,[r5,#4];
+            bic r3,r1,r2;ldr r7,[r6,#{BUTTON_HELD}];cmp r7,#0;bne owned;
+            tst r3,#{REC};beq passthrough;
+            ldr r0,[r6,#{worker.ARM}];cmp r0,#2;bne passthrough;
+            {constant('r0',VIEW_KIND)}ldrb r0,[r0];cmp r0,#0;bne passthrough;
+            {constant('r0',UI_SERVICE_PHASE)}ldrb r0,[r0];subs r0,#1;cmp r0,#1;bhi passthrough;
+            {''.join(constant('r0',p)+'ldr r0,[r0];cmp r0,#0;bne passthrough;' for p in OVERLAY_BUSY)}
+            mov r8,r3;{invoke(0x10351876)}mov r3,r8;cmp r0,#0;bne passthrough;
+            movs r7,#1;str r7,[r6,#{BUTTON_HELD}];b dispatch;
+            owned:tst r1,#{REC};bne dispatch;movs r0,#0;str r0,[r6,#{BUTTON_HELD}];b dispatch;
+            passthrough:bic r3,r3,#{REC};
+            dispatch:mov r0,r6;ldr r1,[r4];ldr r2,[r5];{call('live_event')}
+            mov r0,r7;pop {{r6-r8,pc}};"""
+        choices = [text('Red button'), *formats]
+        roles = [text('Show/hide icons'), text('Record Live photo')]
+        selected = text('Selected')
+        codes['live_restore_role'] = f"""push {{r4,lr}};{call('live_state')}mov r4,r0;cbz r4,done;
+            ldr r1,[r4,#{BUTTON_ROLE}];cbz r1,done;{call('live_prepare')}cmp r0,#1;bne done;
+            ldr r1,[r4,#{FORMAT}];ldr r2,[r4,#{LAYOUT}];orr r1,r1,r2,lsl #8;
+            str r1,[r4,#{COMMITTED}];dmb ish;movs r1,#2;str r1,[r4,#{worker.ARM}];
+            done:pop {{r4,pc}};"""
         codes['bitrate_labels'] = f"""push {{r4,lr}};{label(title,TITLE_SLOT)}
             {''.join(label(ptr,LABEL_SLOT+i) for i,ptr in enumerate(choices))}
             {''.join(label(empty,MARK_SLOT+i) for i in range(ROWS))}
-            {state_addr}ldr r2,[r0];cmp r2,#0;beq current;
-            ldr r2,[r0,#{FORMAT}];adds r2,#1;cmp r2,#3;it hi;movhi r2,#0;
-            current:{constant('r0',table)}ldr r0,[r0,r2,lsl #2];movs r1,#{CURRENT_SLOT};movs r2,#0;{call('text')}
+            {choice_label(BUTTON_ROLE, roles, MARK_SLOT)}
+            {choice_label(BUTTON_ROLE, roles, CURRENT_SLOT)}
+            {state_addr}ldr r1,[r0,#{FORMAT}];cmp r1,#2;bhi done;adds r1,#{MARK_SLOT+1};
+            {constant('r0',selected)}movs r2,#0;{call('text')}
             done:movs r0,#0;pop {{r4,pc}};"""
         codes['bitrate_action'] = f"""push {{r4-r8,lr}};mov r4,r0;ldrh r5,[r4,#22];ldrh r1,[r4,#24];
             add r5,r1;cmp r5,#3;bhi done;{state_addr}mov r6,r0;
-            cmp r5,#0;bne format;movs r1,#0;{call('live_arm')}b parent;
-            format:movw r0,#{worker.MOVIE_FILE_TYPE};{invoke(worker.READ_SETTING)}cmp r0,#{worker.MP4};beq save;
+            cmp r5,#0;bne format;
+            addw r8,r6,#{BUTTON_ROLE};ldr r7,[r8];cmp r7,#0;bne toggle;
+            movw r0,#{worker.MOVIE_FILE_TYPE};{invoke(worker.READ_SETTING)}cmp r0,#{worker.MP4};beq prepare;
             movs r0,#2;movs r1,#{VIDEO_FILE_TYPE_PAGE};{invoke(0x1045f732)}b done;
-            save:mov r0,r6;{call('live_prepare')}cmp r0,#1;bne unavailable;
-            subs r5,#1;ldr r7,[r6,#{FORMAT}];str r5,[r6,#{FORMAT}];
-            {call('live_save')}cmp r0,#1;beq enable;str r7,[r6,#{FORMAT}];mov r0,r4;{call('show_error')}b done;
-            enable:ldr r1,[r6,#{LAYOUT}];orr r1,r5,r1,lsl #8;str r1,[r6,#{COMMITTED}];
-            dmb ish;movs r1,#2;str r1,[r6,#{worker.ARM}];b parent;
+            prepare:mov r0,r6;{call('live_prepare')}cmp r0,#1;bne unavailable;
+            toggle:eor r5,r7,#1;b save;
+            format:addw r8,r6,#{FORMAT};ldr r7,[r8];subs r5,#1;
+            save:str r5,[r8];{call('live_save')}cmp r0,#1;beq saved;
+            str r7,[r8];mov r0,r4;{call('show_error')}b done;
+            saved:ldr r1,[r6,#{LAYOUT}];ldr r2,[r6,#{FORMAT}];orr r1,r2,r1,lsl #8;str r1,[r6,#{COMMITTED}];
+            addw r1,r6,#{BUTTON_ROLE};cmp r1,r8;bne parent;
+            mov r0,r6;lsls r1,r5,#1;{call('live_arm')}b parent;
             unavailable:{call('get')}movs r1,#8;str r1,[r0,#{MENU_RESULT}];mov r0,r4;{call('show_error')}b done;
             parent:mov r0,r4;{call('page_return')}done:movs r0,#0;pop {{r4-r8,pc}};"""
     codes.update(worker.routines(f,state,TAKE,COMMITTED,AT_TRIGGER,CARD_EPOCH,TRIGGER_EPOCH,
@@ -248,7 +291,8 @@ def finish(plan, f, extension, identifiers):
         live = plan.features['live_capture_trial']
         live.pop('repeat_row')
         live.pop('one_shot_consumed_on')
-        live.update(version=29, red_button=True, menu_rows=['Off','Android','iPhone','Both'],
+        live.update(version=30, red_button=True, menu_rows=['Red button','Android','iPhone','Both'],
+                    button_roles=['Show/hide icons','Record Live photo'], button_role_offset=BUTTON_ROLE,
                     persistent_link=True, edited_cover_link=True, link_gui_buffer_offset=LINK_GUI_BUFFER,
                     cover_cancel_inputs=['playback button','shutter half-press'],
                     stop='owned native movie command after the automatic shutter and a 1 s tail')

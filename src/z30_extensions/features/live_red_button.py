@@ -26,9 +26,10 @@ def worker_edits(plan, fn, body_contacts):
 
     edge = fn['live_keys'] + 28
     original = bytes.fromhex('43ea0603')
-    if read(edge,4) != original:
-        raise ValueError('Expected the trial switch combiner at the input hook')
-    add(edge, assemble('bic.w r3,r3,r6;', edge, 4))
+    if not body_contacts:
+        if read(edge,4) != original:
+            raise ValueError('Expected the trial switch combiner at the input hook')
+        add(edge, assemble('bic.w r3,r3,r6;', edge, 4))
 
     # The scanner only posts work. All potentially blocking calls run in the
     # existing trial worker. The three shutter-latch words serve as counters
@@ -42,6 +43,22 @@ def worker_edits(plan, fn, body_contacts):
         posted = ''
     leave_edit = ''
     if body_contacts:
+        # The scanner also builds a no-edge snapshot on resynchronization.
+        # A held Live press must stay invisible on that path as well.
+        sync_site = 0x101e3490
+        sync_resume = 0x101e349c
+        sync = fn['live_sync_key']
+        original_sync = assemble('ldr r1,[r4,#4];sub.w r0,r4,#0x1b0;mov r2,r1;bl 0x101dd502;',
+                                 sync_site, sync_resume-sync_site)
+        if read(sync_site,len(original_sync)) != original_sync:
+            raise ValueError('Unexpected stock SW1 resynchronization')
+        sync_code = f"""push {{r3,r7,r12,lr}};mrs r7,apsr;{call(fn['live_state'])}
+            ldr r1,[r4,#4];cbz r0,construct;ldr r0,[r0,#{cap.BUTTON_HELD}];cbz r0,construct;
+            bic r1,r1,#{w.MOVIE};construct:msr apsr_nzcvq,r7;pop {{r3,r7,r12,lr}};
+            sub.w r0,r4,#0x1b0;mov r2,r1;{call(cap.CONSTRUCTOR)}
+            {constant('lr',sync_resume|1)}ldr.w pc,={sync_resume|1};"""
+        add(sync,assemble(sync_code,sync,96))
+        add(sync_site,jump(sync_site,sync,sync_resume-sync_site))
         # Observe K and a fresh physical half-press. Leave the original switch
         # record untouched so the playback task still decides where to go.
         switch = 0x1072e9a0

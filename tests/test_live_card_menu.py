@@ -18,7 +18,8 @@ class LiveCardTests(unittest.TestCase):
     def test_relocated_card_menu(self):
         from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_HOOK_CODE
         from unicorn.arm_const import (UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_SP,
-                                       UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3)
+                                       UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3,
+                                       UC_ARM_REG_R4, UC_ARM_REG_R5)
         from test_card import Memory
 
         stock = extract_eg(SOURCE.read_bytes())
@@ -56,15 +57,18 @@ class LiveCardTests(unittest.TestCase):
             cpu.reg_write(UC_ARM_REG_LR,stop | 1)
             cpu.emu_start(functions[name] | 1, stop, count=3000)
             self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), stop)
-        choices = ['Off','Android','iPhone','Both']
-        for i, expected in enumerate(choices):
+        choices = ['Red button','Android','iPhone','Both']
+        for i, expected in enumerate(['Show/hide icons','Record Live photo']):
             labels.clear()
             offset = state + feature['state_offset']
             cpu.mem_write(offset + live.worker.ARM, struct.pack('<I', 2 if i else 0))
-            cpu.mem_write(offset + live.FORMAT, struct.pack('<I', max(0,i-1)))
+            cpu.mem_write(offset + live.BUTTON_ROLE, struct.pack('<I', i))
+            cpu.mem_write(offset + live.FORMAT, struct.pack('<I', i))
             run('bitrate_labels')
             self.assertEqual([labels[live.LABEL_SLOT + row] for row in range(4)], choices)
             self.assertEqual(labels[live.CURRENT_SLOT], expected)
+            self.assertEqual(labels[live.MARK_SLOT], expected)
+            self.assertEqual(labels[live.MARK_SLOT+1+i], 'Selected')
             self.assertNotIn(live.EDITOR_SLOT, labels)
             run('editor_label')
             self.assertEqual(labels[live.EDITOR_SLOT], 'Select Live cover')
@@ -101,3 +105,63 @@ class LiveCardTests(unittest.TestCase):
             self.assertEqual(struct.unpack('<I', cpu.mem_read(offset+field,4))[0], expected)
         press(0, live.REC)
         self.assertEqual(len(posted), 1)
+
+        # Run both real scanner entry points and the stock event constructor.
+        # Each event contains current, previous, changed, pressed and released.
+        from z30_extensions.features.card.ready_banner import VIEW_KIND, UI_SERVICE_PHASE, OVERLAY_BUSY
+        sync_site = 0x101e3490
+        selector = 0x10351876
+        for page in {address & ~4095 for address in
+                     (live.SITE,sync_site,live.CONSTRUCTOR,VIEW_KIND,UI_SERVICE_PHASE,*OVERLAY_BUSY,selector)}:
+            cpu.mem_map(page,4096)
+            if card.BASE <= page < card.DRAM_END:
+                cpu.mem_write(page,memory.read(page+card.DRAM_ALIAS,4096))
+        video_mode = 0
+        def read_selector(emu, address, size, data):
+            emu.reg_write(UC_ARM_REG_R0,video_mode)
+            emu.reg_write(UC_ARM_REG_PC,emu.reg_read(UC_ARM_REG_LR))
+        cpu.hook_add(UC_HOOK_CODE,read_selector,begin=selector,end=selector)
+        current, previous, dest = state+0x10000,state+0x10100,state+0x10200
+        def scan(now, prior, sync=False):
+            cpu.mem_write(current,struct.pack('<3I',0,now,0))
+            cpu.mem_write(previous,struct.pack('<3I',0,prior,0))
+            for reg,val in ((UC_ARM_REG_R4,current),(UC_ARM_REG_R5,previous),
+                            (UC_ARM_REG_R0,dest),(UC_ARM_REG_R2,prior)):
+                cpu.reg_write(reg,val)
+            start,end = (sync_site,sync_site+12) if sync else (live.SITE,live.SITE+8)
+            cpu.emu_start(start|1,end,count=2000)
+            self.assertEqual(cpu.reg_read(UC_ARM_REG_PC),end)
+            return struct.unpack('<5I',cpu.mem_read(current-0x1b0 if sync else dest,20))
+        rec, other = live.REC, 0x40
+        def gesture(capture):
+            posted.clear()
+            put(live.worker.ACTIVE,0)
+            mask = other if capture else rec|other
+            self.assertEqual(scan(rec|other,0),(mask,0,mask,mask,0))
+            self.assertEqual(scan(rec|other,rec|other,True),(mask,mask,0,0,0))
+            self.assertEqual(scan(rec|other,rec|other),(mask,mask,0,0,0))
+            self.assertEqual(scan(0,rec|other),(0,mask,mask,0,mask))
+            self.assertEqual(len(posted),int(capture))
+        cpu.mem_write(UI_SERVICE_PHASE,b'\x01')
+        put(live.worker.ARM,0)
+        gesture(False)
+        put(live.worker.ARM,2)
+        gesture(True)
+        video_mode = 1
+        gesture(False)
+        video_mode = 0
+        cpu.mem_write(OVERLAY_BUSY[0],struct.pack('<I',1))
+        gesture(False)
+        cpu.mem_write(OVERLAY_BUSY[0],bytes(4))
+        cpu.mem_write(VIEW_KIND,b'\x03')
+        gesture(False)
+        # Keep the initial owner's decision through a mode change while held.
+        put(live.worker.ACTIVE,0)
+        cpu.mem_write(VIEW_KIND,bytes(1))
+        self.assertEqual(scan(rec,0),(0,0,0,0,0))
+        video_mode = 1
+        self.assertEqual(scan(0,rec),(0,0,0,0,0))
+        self.assertEqual(scan(rec,0),(rec,0,rec,rec,0))
+        video_mode = 0
+        self.assertEqual(scan(rec,rec),(rec,rec,0,0,0))
+        self.assertEqual(scan(0,rec),(0,rec,rec,0,rec))

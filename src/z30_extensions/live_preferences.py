@@ -12,6 +12,6 @@ def decode(data):
         raise ValueError('Live settings must contain exactly 16 bytes')
     magic, layout, output, checksum = struct.unpack('<4I', data)
     if (magic != MAGIC or checksum != (~(magic ^ layout ^ output) & 0xffffffff)
-            or layout >= len(LAYOUTS) or output >= len(FORMATS)):
+            or (layout & ~0x100) >= len(LAYOUTS) or output >= len(FORMATS)):
         raise ValueError('Invalid Live settings on the card')
-    return FORMATS[output], LAYOUTS[layout]
+    return FORMATS[output], LAYOUTS[layout & ~0x100]
