@@ -1,0 +1,150 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -108,6 +108,10 @@
+     int64_t copy_deadline[4];
+     uint32_t i2c_regs[4][11];
+     uint8_t i2c_tx[4][16];
++    bool icm42605;
++    uint8_t imu_bank, imu_index, imu_regs[5][128];
++    unsigned imu_rx, imu_transactions, imu_accel_reads;
++    bool imu_accel_transfer;
+     unsigned i2c_tx_count[4];
+     bool i2c_pending[4];
+     int64_t i2c_deadline[4];
+@@ -2163,6 +2167,80 @@
+                 (s->i2c_regs[ch][4] & ~s->i2c_regs[ch][8] & 0x2ff) != 0);
+ }
+ 
++/* Optional stationary ICM-42605, DS-000292.  Firmware owns the register
++ * pointer, bus transfers and its sample timer. No camera tasks are invoked. */
++static void imu_reset(Z30LabState *s)
++{
++    memset(s->imu_regs, 0, sizeof(s->imu_regs));
++    s->imu_bank = 0;
++    s->imu_regs[0][0x75] = 0x42;
++    s->imu_regs[0][0x2d] = 0x10; /* INT_STATUS.RESET_DONE_INT */
++    s->imu_regs[0][0x13] = 0x05;
++    s->imu_regs[0][0x4c] = 0x30;
++    s->imu_regs[0][0x4d] = 0x91;
++    s->imu_regs[0][0x4f] = s->imu_regs[0][0x50] = 0x06;
++}
++
++static void imu_transfer(Z30LabState *s)
++{
++    const unsigned ch = 2;
++    uint32_t *r = s->i2c_regs[ch];
++    unsigned count = s->i2c_tx_count[ch];
++    bool read = r[0] & 1;
++    if (count) {
++        s->imu_index = s->i2c_tx[ch][0] & 0x7f;
++    }
++    if (s->imu_transactions < 32) {
++        s->imu_transactions++;
++        fprintf(stderr, "Z30_IMU %s bank=%u reg=%02x bytes=%u\n",
++                read ? "read" : "write", s->imu_bank, s->imu_index,
++                read ? r[5] : count);
++    }
++    for (unsigned i = 1; i < count; i++) {
++        unsigned reg = s->imu_index++ & 0x7f;
++        uint8_t value = s->i2c_tx[ch][i];
++        if (reg == 0x76) {
++            if ((value & 7) < 5) { s->imu_bank = value & 7; }
++        } else if (!s->imu_bank && reg == 0x11 && (value & 1)) {
++            imu_reset(s);
++        } else if (s->imu_bank || reg != 0x75) {
++            s->imu_regs[s->imu_bank][reg] = value;
++        }
++    }
++    s->i2c_tx_count[ch] = 0;
++    r[1] &= ~0x40U;
++    if (read && r[5]) {
++        s->imu_accel_transfer = !s->imu_bank && s->imu_index == 0x1f && r[5] == 6;
++        s->imu_rx = r[5];
++        r[1] |= 0x20;
++    }
++    r[5] = 0;
++    r[4] |= (!count && !read && (r[0] & 0x20)) ? 0x10 : 1;
++    z30_i2c_irq(s, ch);
++}
++
++static uint8_t imu_read(Z30LabState *s)
++{
++    unsigned reg = s->imu_index++ & 0x7f;
++    if (reg == 0x76) {
++        return s->imu_bank;
++    }
++    uint8_t *bank = s->imu_regs[s->imu_bank];
++    if (!s->imu_bank && reg >= 0x1f && reg <= 0x24) {
++        /* Stationary sensor, +1 g on Z. Disabled axes have no valid sample. */
++        unsigned scale = bank[0x50] >> 5;
++        unsigned mode = bank[0x4e] & 3;
++        uint16_t axis = mode < 2 || scale > 3 ? 0x8000 :
++                        reg < 0x23 ? 0 : 2048U << scale;
++        bool first = ((reg - 0x1f) & 1) == 0;
++        bool big_endian = (bank[0x4c] & 0x10) != 0;
++        return first == big_endian ? axis >> 8 : axis & 0xff;
++    }
++    uint8_t value = bank[reg];
++    if (!s->imu_bank && reg == 0x2d) { bank[reg] = 0; }
++    return value;
++}
++
+ static void z30_i2c_complete(void *opaque)
+ {
+     Z30LabState *s = opaque;
+@@ -2172,6 +2250,10 @@
+         if (s->i2c_deadline[ch] > now) { next = MIN(next, s->i2c_deadline[ch]); continue; }
+         s->i2c_pending[ch] = false;
+         s->i2c_regs[ch][1] &= ~0x100U;
++        if (s->icm42605 && ch == 2 && s->i2c_regs[ch][2] == 0x68) {
++            imu_transfer(s);
++            continue;
++        }
+         /* Empty bus: no slave acknowledges an address, so report NACK.
+          * No receive bytes or successful peripheral reply are fabricated. */
+         s->i2c_regs[ch][4] |= 4;
+@@ -2208,6 +2290,10 @@
+         if (i == 1 || i == 8 || (*value & ~(uint64_t)mask)) { return false; }
+         if (i == 0) {
+             if (*value & 0x40) {
++                if (ch == 2 && s->icm42605) {
++                    s->imu_rx = 0;
++                    r[1] &= ~0x20U;
++                }
+                 s->i2c_tx_count[ch] = 0; r[5] = 0; r[1] &= ~0x140U;
+                 s->i2c_pending[ch] = false;
+             }
+@@ -2234,8 +2320,22 @@
+         else { r[i] = *value; }
+         z30_i2c_irq(s, ch);
+     } else {
+-        if (i == 3) { return false; } /* No RX data exists on an empty bus. */
+-        *value = i == 5 && !(r[0] & 1) ? s->i2c_tx_count[ch] : i >= 9 ? 0 : r[i];
++        if (i == 3) {
++            if (!s->icm42605 || ch != 2 || !s->imu_rx) { return false; }
++            *value = imu_read(s);
++            if (--s->imu_rx == 0) {
++                r[1] &= ~0x20U;
++                if (s->imu_accel_transfer) {
++                    s->imu_accel_reads++;
++                    if (s->imu_accel_reads == 1 || s->imu_accel_reads % 64 == 0) {
++                        fprintf(stderr, "Z30_IMU_ACCEL_READS count=%u time_ns=%" PRId64 "\n",
++                                s->imu_accel_reads, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++                    }
++                }
++            }
++        } else {
++            *value = i == 5 && !(r[0] & 1) ? s->i2c_tx_count[ch] : i >= 9 ? 0 : r[i];
++        }
+     }
+     z30_mmio_trace(addr, size, write, *value);
+     return true;
+@@ -3465,6 +3565,8 @@
+         if (s->capture_test_pulse) {
+             fprintf(stderr, "Z30_TG_TEST_SOURCE delay_ns=1000000 status=0x10 diagnostic_only=1\n");
+         }
++        s->icm42605 = getenv("Z30_ICM42605_TEST") != NULL;
++        if (s->icm42605) { imu_reset(s); }
+         s->i2c_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_i2c_complete, s);
+         for (unsigned ch = 0; ch < 4; ch++) {
+             s->i2c_regs[ch][7] = 0xff;
