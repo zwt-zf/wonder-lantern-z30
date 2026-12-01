@@ -1176,6 +1176,8 @@ def main(argv=None):
                    help="Index with the stock card worker and open the displayed photo's i menu")
     p.add_argument('--open-playback-retouch', action='store_true',
                    help='Also press OK on Retouch and require its submenu for the same photo')
+    p.add_argument('--editor-movie-screen-reference',type=Path,
+                   help='Compare the linked movie preview on the LCD to its independently decoded first frame')
     p.add_argument('--inspect-player-movie',help='Observe the indexed movie in stock playback, or open it through the Live row with --photo-editor and a modeled capture association')
     p.add_argument('--playback-from-liveview', action='store_true',
                    help='Start the stock playback test from the emulator shooting UI fixture instead of My Menu')
@@ -1232,6 +1234,9 @@ def main(argv=None):
                                 not Path(a.playback_neighbor[1]).is_file()):
         p.error('--playback-neighbor requires a standalone screen comparison and a second local JPEG')
     editor_from_preview = a.photo_editor and a.open_playback_retouch
+    if a.editor_movie_screen_reference and not (editor_from_preview and a.editor_from_card
+                                               and a.editor_movie_screen_reference.is_file()):
+        p.error('--editor-movie-screen-reference needs a local reference and the on-card editor from photo preview')
     if a.check_playback_i_menu and (not a.playback_screen_reference or a.playback_key_probe
                                     or (a.inspect_player_movie and not editor_from_preview)):
         p.error('--check-playback-i-menu requires a standalone stock photo screen comparison')
@@ -1554,6 +1559,16 @@ def main(argv=None):
                                     from_card=a.editor_from_card,writer_reference=a.card_writer_reference,
                                     expected_format=258 if a.editor_packed_format is None else a.editor_packed_format,
                                     observe_player=bool(a.inspect_player_movie),from_preview=editor_from_preview)
+                if a.editor_movie_screen_reference:
+                    if edit_result['movie_display_allowed'] is not True or edit_result['selected_after']!=edit_result['expected_movie']:
+                        raise ValueError('Editor did not select a displayable linked movie')
+                    s.run_for(2)
+                    selected=int(s.input(0x10465984,[0x3d10])['registers']['r0'],16)
+                    if active()!=0xc183f494 or selected!=int(edit_result['expected_movie'],16):
+                        raise ValueError('The full-screen player lost the linked movie before scanout')
+                    s.frame('linked-movie-preview')
+                    comparison=compare_playback_screen(s.out/'linked-movie-preview.png',a.editor_movie_screen_reference)
+                    (s.out/'linked-movie-preview.json').write_text(json.dumps(comparison,indent=2),encoding='utf-8')
             if a.editor_exit_inputs:
                 if not report['features']['live_capture_trial'].get('cover_cancel_inputs'):
                     raise ValueError('This image does not implement cancellation via the body controls')

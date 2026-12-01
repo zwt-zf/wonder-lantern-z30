@@ -97,6 +97,10 @@ def read_live_build(path, stock):
 def add_camera_movie_preview(path):
     """Add the Z30 playback metadata to a movie closed by the virtual sensor."""
     with av.open(str(path)) as movie:
+        video = movie.streams.video[0]
+        rate, frames = video.average_rate, video.frames
+        audio = movie.streams.audio[0]
+        channels, sample_rate = len(audio.layout.channels), audio.rate
         frame = next(movie.decode(video=0)).to_image()
 
     def preview(size):
@@ -108,14 +112,27 @@ def add_camera_movie_preview(path):
         # The Nikon preview starts with JPEG coding tables after SOI.
         if jpeg[2:4] != b'\xff\xe0':
             raise ValueError('Expected a JFIF header on the simulated preview')
-        return jpeg[:2] + jpeg[4 + int.from_bytes(jpeg[4:6], 'big'):]
+        return image.size, jpeg[:2] + jpeg[4 + int.from_bytes(jpeg[4:6], 'big'):]
 
     tags = bytearray()
     for tag, value in enumerate((b'NIKON CORPORATION\0', b'NIKON Z 30\0', b'Ver.01.20\0'), 1):
         tags.extend(struct.pack('>IHH', tag, 2, len(value)) + value)
-    large = preview((640, 360))
+    def add_field(tag, kind, count, encoding, *values):
+        tags.extend(struct.pack('>IHH' + encoding, tag, kind, count, *values))
+
+    thumb_size, thumb = preview((160, 90))
+    preview_size, large = preview((640, 360))
+    for tag, count in ((0x13, frames), (0x14, 0), (0x15, 0)):
+        add_field(tag, 4, 2, 'II', count, 0)
+    for tag in (0x16, 0x17):
+        add_field(tag, 5, 1, 'II', rate.numerator, rate.denominator)
+    for tag, value in ((0x18, 1), (0x21, 2), (0x22, frame.width), (0x23, frame.height),
+                       (0x24, 1), (0x31, 2), (0x32, channels), (0x33, 16), (0x34, sample_rate)):
+        add_field(tag, 3, 1, 'H', value)
+    add_field(0x101, 3, 4, '4H', *thumb_size, *preview_size)
+    add_field(0x102, 3, 8, '8H', *preview_size, 0, 0, 0, 0, 0, 0)
     directory = (box(b'NCHD', b'Nikon\0\x02\0\0\0') + box(b'NCTG', tags)
-                 + box(b'NCTH', preview((160, 90))) + box(b'NCVW', large)
+                 + box(b'NCTH', thumb) + box(b'NCVW', large)
                  + box(b'NCM1', large) + box(b'NCM2', b'') + box(b'NCDB', b''))
     atoms = list(children(path.read_bytes()))
     if [kind for kind, _ in atoms] != [b'ftyp', b'free', b'mdat', b'moov']:
