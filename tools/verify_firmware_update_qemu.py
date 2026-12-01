@@ -952,10 +952,12 @@ def indexed_movie(s,movie_path):
 
 
 def verify_editor_retry(s, report, photo_id, movie_path, *, from_card=False,writer_reference=None,
-                        expected_format=258,observe_player=False):
+                        expected_format=258,observe_player=False,from_preview=False):
     """Use the guest's Retouch control with a seeded take or a cold card."""
     live = report['features']['live_capture_trial']
-    functions = report['features']['shutter_sound']['functions']
+    features = report['features']
+    menu = features['menu_framework'] if 'menu_framework' in features else features['shutter_sound']
+    functions = menu['functions']
     editor = live['photo_editor']
     def call(fn, args=()):
         return int(s.input(fn, list(args))['registers']['r0'],16)
@@ -978,7 +980,8 @@ def verify_editor_retry(s, report, photo_id, movie_path, *, from_card=False,writ
         photo_slot = state+live['history_offset']+slot*editor['history_entry_size']+16
         assert s.remote.command(f'M{photo_slot:x},4:'+struct.pack('<I',photo_id).hex()) == 'OK'
     prop = int(editor['selected_property'],16)
-    call(0x10465990,[prop,photo_id])
+    if not from_preview:
+        call(0x10465990,[prop,photo_id])
     if call(0x10465984,[prop]) != photo_id:
         raise ValueError('Starting photo selection failed')
     action = int(editor['action'],16)
@@ -1220,13 +1223,15 @@ def main(argv=None):
     if a.playback_neighbor and (not a.playback_screen_reference or a.playback_key_probe or
                                 not Path(a.playback_neighbor[1]).is_file()):
         p.error('--playback-neighbor requires a standalone screen comparison and a second local JPEG')
+    editor_from_preview = a.photo_editor and a.open_playback_retouch
     if a.check_playback_i_menu and (not a.playback_screen_reference or a.playback_key_probe
-                                    or a.inspect_player_movie):
+                                    or (a.inspect_player_movie and not editor_from_preview)):
         p.error('--check-playback-i-menu requires a standalone stock photo screen comparison')
     if a.open_playback_retouch and not a.check_playback_i_menu:
         p.error('--open-playback-retouch requires --check-playback-i-menu')
     if a.inspect_stock_photo and (not a.index_playback_card or not a.playback_file
-                                  or a.image or a.stock_video_start or (a.photo_record_probe and not a.playback_key_probe)):
+                                  or (a.image and not editor_from_preview) or a.stock_video_start
+                                  or (a.photo_record_probe and not a.playback_key_probe)):
         p.error('--inspect-stock-photo requires a standalone indexed stock JPEG or a stock playback key test')
     if a.editor_retry_movie and (not a.index_playback_card or not a.photo_editor or
                                  not re.fullmatch(r'A:\\DCIM\\[0-9]{3}[A-Z0-9_]{5}\\[A-Z0-9_]{4}[0-9]{4}\.MP4', a.editor_retry_movie)):
@@ -1383,7 +1388,8 @@ def main(argv=None):
                                           a.playback_neighbor[0], Path(a.playback_neighbor[1]))
             if a.check_playback_i_menu:
                 check_playback_i_menu(s, int(photo['photo_id'], 16), open_retouch=a.open_playback_retouch)
-            return
+            if not editor_from_preview:
+                return
         if a.stock_video_start and a.playback_file:
             verify_card_file()
             if a.assisted_capture_start:
@@ -1515,7 +1521,8 @@ def main(argv=None):
             return
         if a.photo_editor:
             editor = report['features']['live_capture_trial']['photo_editor']
-            s.input(0x1045f732, [3, 49]); s.run_for(1)
+            if not editor_from_preview:
+                s.input(0x1045f732, [3, 49]); s.run_for(1)
             page = active()
             if page != int(editor['page'], 16):
                 raise ValueError(f'Picture Retouch did not open: {page:#x}')
@@ -1526,13 +1533,19 @@ def main(argv=None):
                 key(0x254)
             else:
                 raise ValueError('Live cover did not receive focus')
+            if editor_from_preview:
+                selected = s.input(0x10465984, [0x3d10])['registers']['r0']
+                if int(selected,16) != int(photo['photo_id'],16):
+                    raise ValueError('Focusing the Live row lost the previewed photo')
+                (s.out/'live-row-from-preview.json').write_text(json.dumps(dict(
+                    photo=selected, page=hex(page), focused_row=editor['row'])),encoding='utf-8')
             s.frame('02-live-cover')
             if a.editor_retry_movie or a.inspect_player_movie:
                 photo = verify_card_file()
                 edit_result=verify_editor_retry(s,report,int(photo['photo_id'],16),a.editor_retry_movie or a.inspect_player_movie,
                                     from_card=a.editor_from_card,writer_reference=a.card_writer_reference,
                                     expected_format=258 if a.editor_packed_format is None else a.editor_packed_format,
-                                    observe_player=bool(a.inspect_player_movie))
+                                    observe_player=bool(a.inspect_player_movie),from_preview=editor_from_preview)
             if a.editor_exit_inputs:
                 if not report['features']['live_capture_trial'].get('cover_cancel_inputs'):
                     raise ValueError('This image does not implement cancellation via the body controls')
