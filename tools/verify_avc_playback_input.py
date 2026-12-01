@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import struct
 
 
 def picture_hash(frame):
@@ -108,13 +109,44 @@ def inspect_picture_buffers(session, reference, log_offset, submitted):
                                 sha256=digest.hexdigest()))
             expected = next(frames, None)
     (session.out / 'avc-output.json').write_text(json.dumps(matches, indent=2), encoding='utf-8')
+    return matches
 
 
-def inspect_avc_input(session, reference, *, check_output=False):
+def verify_picture_events(frames, notifications, next_event):
+    expected = [dict(size=1920 * 1088 * 3 // 2, luma=f['address'],
+                     chroma=hex(int(f['address'], 16) + 1920 * 1088)) for f in frames]
+    # The native decoder can send an empty descriptor before its first picture.
+    empty = dict(size=0, luma='0x0', chroma='0x0')
+    for _ in range(len(frames) + 2):
+        delivered = notifications[1:] if notifications[:1] == [empty] else notifications
+        if delivered != expected[:len(delivered)]:
+            raise ValueError('Native playback received an incorrect picture descriptor')
+        if len(delivered) == len(expected):
+            return
+        next_event()
+    raise ValueError('Native playback did not receive all verified pictures')
+
+
+def inspect_avc_input(session, reference, *, check_output=False, check_ready=False):
     log = session.out / 'devices.log'
     offset = log.stat().st_size
+    notifications = []
+
+    def picture_event(remote, registers):
+        event = int(registers['r1'], 16)
+        kind, size, luma, chroma = struct.unpack('<4I', remote.memory(event, 16))
+        if kind & 255 == 2:
+            notifications.append(dict(size=size, luma=hex(luma), chroma=hex(chroma)))
+        return {}
+
+    def next_event():
+        session.run_to(0x1055ec20, seconds=5)
+        picture_event(session.remote, session.remote.registers())
+        session.run_to(0x1055ec28, seconds=5)
+
+    observation = dict(observe=(0x1055ec20,), capture=picture_event) if check_ready else {}
     try:
-        session.input(0x103ce96e, [0x25b], seconds=45)
+        session.input(0x103ce96e, [0x25b], seconds=45, **observation)
     except RuntimeError:
         # The stock playback call can still be waiting for decoded output.
         # Only inspect that stopped call if playback actually submitted data.
@@ -145,8 +177,14 @@ def inspect_avc_input(session, reference, *, check_output=False):
                 result.update(ring=hex(base), transfer_bytes=count, inspected_bytes=len(data))
                 (session.out / 'avc-input.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
                 if check_output:
-                    inspect_picture_buffers(session, reference, offset, data)
+                    frames = inspect_picture_buffers(session, reference, offset, data)
+                    if check_ready:
+                        verify_picture_events(frames, notifications, next_event)
+                        (session.out / 'avc-ready.json').write_text(json.dumps(notifications, indent=2), encoding='utf-8')
                 return
             if attempt < 30:
-                session.run_for(.5)
+                if check_ready:
+                    next_event()
+                else:
+                    session.run_for(.5)
     raise ValueError('The player did not transfer compressed pictures into the configured AVC ring')

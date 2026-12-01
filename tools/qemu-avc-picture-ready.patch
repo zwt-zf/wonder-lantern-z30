@@ -1,0 +1,160 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -77,6 +77,15 @@
+     bool recovery_profile;
+     bool jpeg_setup;
+ #ifdef Z30_AVC_PIXELS
++    QEMUTimer *avc_picture_timer;
++    unsigned avc_ready_count;
++    unsigned avc_delivered_count;
++    uint32_t avc_irq_mask;
++    uint32_t avc_irq_status;
++    bool avc_release_pending;
++    bool avc_surface_read;
++    bool avc_retried_slot;
++    bool avc_notify_test;
+     bool avc_output_test;
+     bool avc_output_armed;
+     uint32_t avc_pictures[13];
+@@ -2309,6 +2318,54 @@
+     return true;
+ }
+
++/* The native IRQ handler acknowledges status, then the deferred worker
++ * reads the picture metadata and acknowledges again. Keep the slot stable
++ * across those two acknowledgements. Playback sets its own presentation clock. */
++static void z30_avc_notify(void *opaque)
++{
++    Z30LabState *s = opaque;
++    if (s->avc_delivered_count >= s->avc_ready_count || !(s->avc_irq_mask & 0x800) ||
++        s->avc_irq_status || s->avc_release_pending) {
++        return;
++    }
++    s->avc_irq_status = 0x800;
++    fprintf(stderr, "Z30_AVC_READY slot=%u\n", s->avc_delivered_count);
++    s->avc_surface_read = false;
++    qemu_set_irq(qdev_get_gpio_in(DEVICE(s->priv), 110 - 32), 1);
++}
++
++static void z30_avc_schedule_ready(Z30LabState *s)
++{
++    if (s->avc_delivered_count < s->avc_ready_count) {
++        timer_mod(s->avc_picture_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
++    }
++}
++
++static void z30_avc_acknowledge(Z30LabState *s, uint32_t bits)
++{
++    if (!(bits & 0x800)) {
++        return;
++    }
++    if (s->avc_irq_status) {
++        s->avc_irq_status = 0;
++        s->avc_release_pending = true;
++        qemu_set_irq(qdev_get_gpio_in(DEVICE(s->priv), 110 - 32), 0);
++    } else if (s->avc_release_pending) {
++        s->avc_release_pending = false;
++        /* On startup the driver can acknowledge the slot without fetching
++         * its surface. Keep that first picture until the consumer takes it. */
++        if (s->avc_surface_read) {
++            s->avc_delivered_count++;
++            s->avc_retried_slot = false;
++        } else if (!s->avc_retried_slot) {
++            s->avc_retried_slot = true;
++        } else {
++            return;
++        }
++        z30_avc_schedule_ready(s);
++    }
++}
++
+ /* Process the first contiguous DMA submission after the native start.
+  * Do not flush an incomplete access unit or delayed pictures. Stop at
+  * the registered surface count so pending pictures cannot be overwritten. */
+@@ -2380,6 +2437,10 @@
+ finish:
+     if (slot) {
+         s->avc_output_armed = false;
++        if (s->avc_notify_test) {
++            s->avc_ready_count = slot;
++            z30_avc_schedule_ready(s);
++        }
+     }
+     av_packet_free(&packet);
+     av_frame_free(&frame);
+@@ -3521,7 +3582,29 @@
+ #ifdef Z30_AVC_PIXELS
+     if (s->avc_output_test) {
+         switch (addr) {
++        case 0x24070c24:
++            s->avc_irq_mask = value;
++            if (s->avc_notify_test) {
++                z30_avc_schedule_ready(s);
++            }
++            break;
++        case 0x24070c30:
++            if (s->avc_notify_test) {
++                z30_avc_acknowledge(s, value);
++                return true;
++            }
++            break;
+         case 0x24070490:
++            if (s->avc_notify_test) {
++                timer_del(s->avc_picture_timer);
++                s->avc_ready_count = 0;
++                s->avc_retried_slot = false;
++                s->avc_surface_read = false;
++                s->avc_delivered_count = 0;
++                s->avc_irq_status = 0;
++                s->avc_release_pending = false;
++                qemu_set_irq(qdev_get_gpio_in(DEVICE(s->priv), 110 - 32), 0);
++            }
+             s->avc_output_armed = false;
+             memset(s->avc_pictures, 0, sizeof(s->avc_pictures));
+             s->avc_picture_index = UINT32_MAX;
+@@ -3542,7 +3625,7 @@
+             }
+             break;
+         case 0x24070454:
+-            s->avc_output_armed = (value == 2);
++            s->avc_output_armed = (value == 2 && !s->avc_ready_count);
+             break;
+         }
+     }
+@@ -3593,6 +3676,24 @@
+     Z30LabState *s = opaque;
+     int index = z30_early_index(addr);
+     uint64_t fill_value = 0;
++#ifdef Z30_AVC_PIXELS
++    if (s->avc_notify_test && size == 4 && (s->avc_irq_status || s->avc_release_pending)) {
++        uint32_t result;
++        switch (addr) {
++        case 0x24070c28: result = s->avc_irq_status; break;
++        case 0x24070fc0: result = s->avc_delivered_count; break;
++        case 0x24070d08: result = ((1088 / 16 - 1) << 8) | (1920 / 16 - 1); break;
++        case 0x240704d4:
++            result = s->avc_chroma_offset;
++            s->avc_surface_read = true;
++            break;
++        default: goto avc_regular_read;
++        }
++        fprintf(stderr, "Z30_AVC_RESULT reg=%08x value=%08x\n", (uint32_t)addr, result);
++        return result;
++    }
++avc_regular_read:
++#endif
+     if (s->avc_control_test && size == 4 &&
+         (addr == 0x24070490 || addr == 0x24070498 ||
+          addr == 0x240704f0 || addr == 0x240704fc)) {
+@@ -4005,6 +4106,11 @@
+         s->mvd_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_mvd_complete, s);
+ #ifdef Z30_AVC_PIXELS
+         s->avc_output_test = g_strcmp0(getenv("Z30_AVC_OUTPUT_TEST"), "1") == 0;
++        s->avc_notify_test = s->avc_output_test &&
++            g_strcmp0(getenv("Z30_AVC_NOTIFY_TEST"), "1") == 0;
++        if (s->avc_notify_test) {
++            s->avc_picture_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_avc_notify, s);
++        }
+ #endif
+         s->avc_control_test = g_strcmp0(getenv("Z30_AVC_PLAYBACK_TEST"), "1") == 0;
+         s->playback_scale_test = g_strcmp0(getenv("Z30_PLAYBACK_SCALE_TEST"), "1") == 0;
