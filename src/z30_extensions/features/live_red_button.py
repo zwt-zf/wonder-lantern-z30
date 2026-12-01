@@ -4,6 +4,7 @@ from ..assembly import assemble, constant, invoke, jump
 from . import live_capture as cap, live_shutter as still, live_auto_export as auto, live_movie_worker as w
 
 PLAY = 2  # ID_SW1_PLAY, K on the camera
+QUEUED, CLAIMED, WITHDRAWN = 1, 2, 3  # values of worker.ACTIVE for a red-button take
 
 
 def worker_edits(plan, fn, body_contacts):
@@ -90,7 +91,7 @@ def worker_edits(plan, fn, body_contacts):
         {call(0x1020a630)}"""
     contact_routine = ''
     released = ''
-    setup = open_window = close_window = stopped = ''
+    setup = open_window = close_window = stopped = claim = ''
     finish = ''
     saved = 'r4-r6'
     stage_store = 'str r5,[r4,#36];'
@@ -102,9 +103,15 @@ def worker_edits(plan, fn, body_contacts):
             ldrb r0,[r4,#37];cmp r0,#0;bne idle;"""
         saved = 'r4-r10'
         stage_store = 'strb r5,[r4,#38];'
-        setup = f'''ldr r0,[r4,#{w.ACTIVE}];cmp r0,#1;bne done;
-            movs r7,#0;movs r8,#0;movs r9,#0;addw r10,r4,#{cap.SHUTTER_CONTROL};
+        setup = f'''addw r10,r4,#{cap.SHUTTER_CONTROL};
+            ldr r0,[r4,#{w.ACTIVE}];cmp r0,#{WITHDRAWN};beq idle;cmp r0,#{QUEUED};bne done;
+            movs r7,#0;movs r8,#0;movs r9,#0;
             ldr r0,[r4,#{w.ARM}];cmp r0,#0;beq idle;'''
+        # Playback can win while the task waits or checks the recorder. Once
+        # this claim succeeds, K remains a stock key and does not abort a take.
+        claim = f'''{call(fn['live_photo_view'])}cmp r0,#0;beq idle;
+            add r0,r4,#{w.ACTIVE};movs r1,#{QUEUED};movs r2,#{CLAIMED};{call(fn['cas'])}
+            cmp r0,#1;bne idle;'''
         open_window = f'''ldr r0,[r10,#{still.BUSY}];cmp r0,#0;bne after_open;
             ldr r0,[r10];tst r0,#1;bne after_open;adds r0,#1;dmb ish;str r0,[r10];after_open:'''
         close_window = f'''ldr r1,[r10];tst r1,#1;beq check_movie;adds r1,#1;str r1,[r10];dmb ish;
@@ -175,7 +182,7 @@ def worker_edits(plan, fn, body_contacts):
         {call(0x10351876)}cmp r0,#0;bne idle;
         {call(0x1020b56c)}cmp r0,#2;bne idle;
         movs r0,#0x45;{call(w.SLOT)}cmp r0,#0;bne idle;
-        {attempt}
+        {attempt}{claim}
         movs r5,#0;str r5,[r4,#{w.END}];movs r5,#1;{stage_store}
         movs r0,#2;bl select_mode;movs r5,#2;{stage_store}{call(0x10351876)}{selected}
         cmp r0,#1;bne restore;

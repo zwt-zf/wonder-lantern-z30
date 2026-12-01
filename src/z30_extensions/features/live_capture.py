@@ -74,7 +74,7 @@ def prepare(plan, f, resources, allocation_size, red_button=False):
     for source in ('shutter','playback'):
         sizes.update({source+'_'+k:v for k,v in live_pair_task.SIZES.items()})
     if red_button:
-        sizes.update(live_route=384, live_restore_role=128, live_sync_key=96)
+        sizes.update(live_route=384, live_restore_role=128, live_sync_key=96, live_photo_view=128)
     for name, size in sizes.items():
         f[name] = plan.alloc(bytes(size))
     if red_button:
@@ -163,14 +163,21 @@ def prepare(plan, f, resources, allocation_size, red_button=False):
             pop {{r0-r4,r7,r12,lr}};push {{r3,r12}};{invoke(CONSTRUCTOR)}
             ldr r12,[sp,#4];add sp,#8;{constant('lr',SITE+7)}ldr r2,[r5,#8];"""
         from .card.ready_banner import VIEW_KIND, UI_SERVICE_PHASE, OVERLAY_BUSY
+        from .live_red_button import PLAY, QUEUED, WITHDRAWN
+        codes['live_photo_view'] = f"""
+            {constant('r0',VIEW_KIND)}ldrb r0,[r0];cmp r0,#0;bne away;
+            {constant('r0',UI_SERVICE_PHASE)}ldrb r0,[r0];subs r0,#1;cmp r0,#1;bhi away;
+            {''.join(constant('r0',p)+'ldr r0,[r0];cmp r0,#0;bne away;' for p in OVERLAY_BUSY)}
+            movs r0,#1;bx lr;away:movs r0,#0;bx lr;"""
         codes['live_route'] = f"""push {{r6-r8,lr}};mov r6,r0;ldr r1,[r4,#4];ldr r2,[r5,#4];
-            bic r3,r1,r2;ldr r7,[r6,#{BUTTON_HELD}];cmp r7,#0;bne owned;
-            tst r3,#{REC};beq passthrough;
+            bic r3,r1,r2;tst r3,#{PLAY};beq ownership;
+            push {{r1-r3,lr}};add r0,r6,#{worker.ACTIVE};movs r1,#{QUEUED};movs r2,#{WITHDRAWN};
+            {call('cas')}pop {{r1-r3,lr}};
+            ownership:ldr r7,[r6,#{BUTTON_HELD}];cmp r7,#0;bne owned;
+            tst r3,#{REC};beq passthrough;tst r1,#{PLAY};bne passthrough;
             ldr r0,[r6,#{worker.ARM}];cmp r0,#2;bne passthrough;
             ldr r0,[r6,#{worker.READY}];cmp r0,#1;bne passthrough;
-            {constant('r0',VIEW_KIND)}ldrb r0,[r0];cmp r0,#0;bne passthrough;
-            {constant('r0',UI_SERVICE_PHASE)}ldrb r0,[r0];subs r0,#1;cmp r0,#1;bhi passthrough;
-            {''.join(constant('r0',p)+'ldr r0,[r0];cmp r0,#0;bne passthrough;' for p in OVERLAY_BUSY)}
+            {call('live_photo_view')}cmp r0,#0;beq passthrough;
             mov r8,r3;{invoke(0x10351876)}cmp r0,#0;bne unavailable;
             {invoke(0x10348b18)}cmp r0,#0;bne unavailable;
             movs r0,#0x45;{invoke(worker.SLOT)}cmp r0,#0;bne unavailable;
@@ -295,7 +302,7 @@ def finish(plan, f, extension, identifiers):
         live = plan.features['live_capture_trial']
         live.pop('repeat_row')
         live.pop('one_shot_consumed_on')
-        live.update(version=32, red_button=True, menu_rows=['Red button','Android','iPhone','Both'],
+        live.update(version=33, red_button=True, menu_rows=['Red button','Android','iPhone','Both'],
                     button_roles=['Show/hide icons','Record Live photo'], button_role_offset=BUTTON_ROLE,
                     persistent_link=True, edited_cover_link=True, link_gui_buffer_offset=LINK_GUI_BUFFER,
                     cover_cancel_inputs=['playback button','shutter half-press'],
