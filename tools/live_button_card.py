@@ -58,9 +58,10 @@ def recorder_key(ctx, key):
 
 
 class ShutterSensor:
-    def __init__(self, ctx, body):
+    def __init__(self, ctx, body=None):
         self.ctx = ctx
         self.body = body
+        self.photo_key = PHOTO.key
         module = ctx.stock.words(0x102a1fc0,1)[0]+4
         backend = ctx.stock.words(0x102a1668,1)[0]
         self.counters = ctx.stock.words(0x102ace00,1)[0]
@@ -74,8 +75,11 @@ class ShutterSensor:
         self.result = self.request+64
         ctx.u.mem_write(self.request+8,struct.pack('<III',self.request+128,self.request+160,self.request+256))
         ctx.u.mem_write(self.request+128,struct.pack('<H5B',2026,11,29,12,0,0))
+        services = [still.ALLOCATE,0x10199bb0,0x10199baa]
+        if body is not None:
+            services.append(worker.SLOT)
         self.hooks = [ctx.u.hook_add(UC_HOOK_CODE,self.service,begin=address,end=address)
-                      for address in (worker.SLOT,still.ALLOCATE,0x10199bb0,0x10199baa)]
+                      for address in services]
 
     def detach(self):
         for handle in self.hooks:
@@ -86,7 +90,7 @@ class ShutterSensor:
         if address == worker.SLOT:
             value = self.body['owner'] if cpu.reg_read(UC_ARM_REG_R0) == 0x45 else self.body.get('still_owner',0)
         elif address == still.ALLOCATE:
-            cpu.mem_write(self.result,struct.pack('<3I',1,1,PHOTO.key))
+            cpu.mem_write(self.result,struct.pack('<3I',1,1,self.photo_key))
             value = 0x04370080
         else:
             value = 0

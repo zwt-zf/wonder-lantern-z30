@@ -5,6 +5,7 @@ import io
 import json
 import struct
 import sys
+from dataclasses import replace
 from pathlib import Path, PureWindowsPath
 
 
@@ -16,7 +17,7 @@ def simulate(args):
     from z30_extensions.features import live_capture as live, live_movie_worker as w
     from z30_extensions.features.card.ready_banner import VIEW_KIND, UI_SERVICE_PHASE, OVERLAY_BUSY
     from native_runtime import Context, RAM, STACK, STOP
-    from live_button_card import MOVIE, PHOTO, ShutterSensor, scan_body_key, compare_playback_key, verify_cover_edit
+    from live_button_card import MOVIE, PHOTO, ShutterSensor, scan_body_key, compare_playback_key, verify_cover_edit, recorder_key
     from native_live_auto import CoverCardService
     from native_live_playback import PlaybackCard
     from simulate_live_capture import VirtualCamera
@@ -85,8 +86,11 @@ def simulate(args):
     u = g.u
     args.output.mkdir(parents=True, exist_ok=False)
     media = VirtualCamera(args.output)
-    body = {'owner': 0}
-    sensor = ShutterSensor(g,body)
+    active_media = media
+    sensor = ShutterSensor(g)
+    slot_table, = g.stock.words(0x1006143c,1)
+    recorder_slot = slot_table+0x45*4
+    g.map(recorder_slot,8)
     sensor.reset()
     def word(addr):
         return int.from_bytes(u.mem_read(addr,4),'little')
@@ -100,6 +104,8 @@ def simulate(args):
     posts, modes = [], []
     selector = 0
     pending_scan = False
+    start_allowed = True
+    commands = []
     g.map(0xc1f87bfc,4)
     g.seed(w.SHUTTER_ROLE)
     Context.set(g,w.SHUTTER_ROLE,0)
@@ -123,18 +129,18 @@ def simulate(args):
             modes.append(selector)
             u.mem_write(0xc18a6fea,bytes([2 if selector else 0]))
             value = 1
-        elif address == 0x10061034:
-            body['owner'] = second
-        elif address == w.SLOT:
-            value = body['owner'] if arg==0x45 else 0
         elif address == 0x10209b42:
-            media.command(arg)
-        elif address in (0x10199e4e,0x101894b0):
+            commands.append(arg)
+            if start_allowed:
+                active_media.command(arg)
+        elif address == 0x10199e4e:
+            value = int(start_allowed)
+        elif address == 0x101894b0:
             value = 1
         elif address == 0x101e38fc:
             pending_scan = True
         g.ret(value)
-    native = (0x10199cdc,0x10351876,0x10348b18,0x10594aa8,0x10061034,0x10209b42,
+    native = (0x10199cdc,0x10351876,0x10348b18,0x10594aa8,0x10209b42,
               0x10199e4e,0x10199e0a,0x101894b0,0x101e38fc)
     capture_hooks = [hook(addr,service) for addr in native]
     state = g.state+report['features']['live_capture_trial']['state_offset']
@@ -147,47 +153,99 @@ def simulate(args):
     if red() != (live.REC,live.REC) or posts:
         raise ValueError('Choosing a format changed the stock red button')
     choose(g,0)
-    if red() != (0,0) or posts != [(state+w.TASK,1)]:
-        raise ValueError('Live red button failed to post exactly one capture')
-    task,flags = posts.pop()
-    handler = word(task+44)
-    if handler != (g.f['live_task_dispatch']|1) or flags & word(task+48) != flags:
-        raise ValueError('The registered task cannot accept this button event')
-    # Pause at native sleeps so the scanner and recorder interrupt can run on
-    # their own stacks without re-entering Unicorn or changing the worker's stack.
+    def request_capture():
+        if red() != (0,0) or posts != [(state+w.TASK,1)]:
+            raise ValueError('Live red button failed to post exactly one capture')
+        task,flags = posts.pop()
+        handler = word(task+44)
+        if handler != (g.f['live_task_dispatch']|1) or flags & word(task+48) != flags:
+            raise ValueError('The registered task cannot accept this button event')
+        return handler,flags
+
+    stock_controls = Context(stock,stock)
+    if args.timing != 'normal':
+        start_allowed = False
+        handler,flags = request_capture()
+        g.call(handler,(flags,))
+        if (commands != [4] or modes != [1,0] or word(recorder_slot) or word(state+w.RESULT)!=0x20 or
+                word(state+w.ACTIVE) or word(state+w.READY)!=1 or word(state+live.TAKE) or media.events or posts):
+            raise ValueError('Rejected recording interfered with the menu, recorder or card')
+        compare_playback_key(g,stock_controls,state)
+        commands.clear()
+        modes.clear()
+        u.mem_write(0xc18a6fea,b'\x02')  # recorder is ready for the retry
+        start_allowed = True
+    def recorder_finished():
+        # C1.20's media notification releases slot 0x45, resets the recording
+        # phase, and delivers the terminal event to the registered callback.
+        if word(recorder_slot)!=(g.f['live_end']|1) or u.mem_read(0xc18a6fed,1)!=b'\x03':
+            raise ValueError('Recorder completion has no matching stop')
+        g.call(0x1020be74,(RAM+0xef300,))
+        if word(recorder_slot) or u.mem_read(0xc18a6fed,1)!=b'\0' or word(state+w.END)!=1:
+            raise ValueError('Stock recorder failed to release the slot and acknowledge completion')
+
+    def run_capture(timing):
+        nonlocal pending_scan
+        handler,flags = request_capture()
+        # Yield to the modeled scanner and recorder on their own stacks.
+        u.reg_write(UC_ARM_REG_SP,STACK+0xb0000)
+        u.reg_write(UC_ARM_REG_LR,STOP|1)
+        u.reg_write(UC_ARM_REG_R0,flags)
+        pc = handler
+        contact_polls = 0
+        stop_polls = 0
+        for _ in range(650):
+            u.emu_start(pc|1,STOP,count=1000000)
+            pc = u.reg_read(UC_ARM_REG_PC)
+            if pc == STOP:
+                break
+            if pc != w.SLEEP:
+                raise ValueError(f'Worker did not reach a modeled sleep ({pc:#x})')
+            active_media.advance(u.reg_read(UC_ARM_REG_R0))
+            pc = u.reg_read(UC_ARM_REG_LR)
+            saved = u.context_save()
+            if pending_scan:
+                contact_polls += 1
+            if pending_scan and (timing!='shutter-deadline' or contact_polls==25):
+                pending_scan = False
+                contact_polls = 0
+                sensor.count_to(active_media.frames)
+                current,previous,event = RAM+0xef000,RAM+0xef080,RAM+0xef100
+                put(current,0)
+                put(previous,0)
+                for register,val in ((UC_ARM_REG_R4,current),(UC_ARM_REG_R5,previous),(UC_ARM_REG_R6,event)):
+                    u.reg_write(register,val)
+                g.block(0x101e338c,0x101e3396)
+                if word(event+16) & w.SHUTTER:
+                    sensor.allocate()
+                    active_media.shutter()
+            if commands[-1:] == [5] and word(recorder_slot):
+                stop_polls += 1
+                if timing!='stop-timeout' and (timing!='stop-deadline' or stop_polls==500):
+                    recorder_finished()
+            u.context_restore(saved)
+            u.reg_write(UC_ARM_REG_R0,0)
+        return pc,handler,stop_polls
+
     capture_hooks.append(hook(w.SLEEP,lambda cpu,*_:cpu.emu_stop()))
-    u.reg_write(UC_ARM_REG_SP,STACK+0xb0000)
-    u.reg_write(UC_ARM_REG_LR,STOP|1)
-    u.reg_write(UC_ARM_REG_R0,flags)
-    pc = handler
-    for _ in range(60):
-        u.emu_start(pc|1,STOP,count=1000000)
-        pc = u.reg_read(UC_ARM_REG_PC)
-        if pc == STOP:
-            break
-        if pc != w.SLEEP:
-            raise ValueError(f'Worker did not reach a modeled sleep ({pc:#x})')
-        media.advance(u.reg_read(UC_ARM_REG_R0))
-        pc = u.reg_read(UC_ARM_REG_LR)
-        saved = u.context_save()
-        if pending_scan:
-            pending_scan = False
-            sensor.count_to(media.frames)
-            current,previous,event = RAM+0xef000,RAM+0xef080,RAM+0xef100
-            put(current,0)
-            put(previous,0)
-            for register,val in ((UC_ARM_REG_R4,current),(UC_ARM_REG_R5,previous),(UC_ARM_REG_R6,event)):
-                u.reg_write(register,val)
-            g.block(0x101e338c,0x101e3396)
-            if word(event+16) & w.SHUTTER:
-                sensor.allocate()
-                media.shutter()
-        if media.events and media.events[-1]['event']=='stop' and body['owner']:
-            g.call(body['owner'],(0x04100045,RAM+0xef300))
-            body['owner'] = 0
-        u.context_restore(saved)
-        u.reg_write(UC_ARM_REG_R0,0)
-    if pc != STOP or modes != [1,0] or word(state+w.ACTIVE) or word(state+w.READY)!=1:
+    pc,handler,stop_polls = run_capture(args.timing)
+    if args.timing=='stop-timeout':
+        if (pc!=STOP or stop_polls!=500 or modes!=[1] or commands!=[4,5] or
+                word(state+w.ACTIVE) or word(state+w.READY)!=2 or word(state+live.TAKE) or
+                any(u.mem_read(state+live.SHUTTER_FRAME,12)) or word(recorder_slot)!=(g.f['live_end']|1)):
+            raise ValueError('Missing stop reply caused a forced mode change, publication or recorder handover')
+        controls = compare_playback_key(g,stock_controls,state)
+        # Let the recorder eventually release its slot and the user return to
+        # photo mode. A disabled worker must pass the next red gesture to stock.
+        recorder_finished()
+        selector = 0
+        edges = red()
+        if edges!=(live.REC,live.REC) or posts:
+            raise ValueError(f'Unavailable Live worker intercepted the next stock gesture: {edges}')
+        return dict(package_sha256=hashlib.sha256(blob).hexdigest(),timing=args.timing,
+                    stop_polls=stop_polls,recorder_commands=commands,mode_transitions=modes,
+                    stock_red_edges=edges,playback_button=controls,registered_take=False)
+    if pc != STOP or modes != [1,0] or commands != [4,5] or word(state+w.ACTIVE) or word(state+w.READY)!=1:
         raise ValueError(f'Capture failed to return to photo mode ({pc:#x}, {modes}, {media.events})')
     generation,photo,movie = struct.unpack('<3I',u.mem_read(state+live.SHUTTER_FRAME,12))
     if not generation or (photo,movie)!=(PHOTO.key,MOVIE.key) or g.opened:
@@ -197,9 +255,9 @@ def simulate(args):
     card_io = PlaybackCard(stock,resident.image,report,[(MOVIE,io.BytesIO(media.movie.read_bytes())),
                            (PHOTO,io.BytesIO())],g)
     card_io.output_fds = (5,6)
-    try:
-        card_service = CoverCardService(card_io,report,g.state)
-        card_service.write_cover(PHOTO.card_path,media.photo.read_bytes())
+    card_service = CoverCardService(card_io,report,g.state)
+    def publish_take(source,photo_item):
+        card_service.write_cover(photo_item.card_path,source.photo.read_bytes())
         names = [e[2] for e in card_io.card_events if e[0]=='rename']
         files = []
         for name in names:
@@ -210,29 +268,70 @@ def simulate(args):
         extensions = {'both':['.JPG','.MOV','.JPG'],'android':['.JPG'],'iphone':['.MOV','.JPG']}
         if [p.suffix for p in files]!=extensions[args.format] or card_io.files or card_service.pending:
             raise ValueError(f'Automatic export did not finish the selected format: {names}')
-        link = f'A:\\DCIM\\R{PHOTO.key>>5:07X}.WLL'
+        link = f'A:\\DCIM\\R{photo_item.key>>5:07X}.WLL'
         link_path = args.output.joinpath(*PureWindowsPath(link).parts[1:])
         link_path.write_bytes(card_io.outputs[link].getvalue())
-        controls = compare_playback_key(g,Context(stock,stock),state)
+        return names,files,link,link_path
+
+    def verify_files(source,files):
+        times,previews = read_clip(source.movie)
+        index = match_camera_cover(source.photo,previews)
+        if index!=source.shutter_frame or len(times)!=source.frames:
+            raise ValueError('JPEG and movie do not show the same take')
+        streams = media_fingerprint(source.movie)
+        if args.format in ('android','both'):
+            check_android(files[0].read_bytes(),source.photo.read_bytes(),source.movie.read_bytes(),'huawei')
+        if args.format in ('iphone','both'):
+            verify_pair(files[-1],files[-2],times[index])
+            if match_camera_cover(files[-1],previews)!=index or media_fingerprint(files[-2])!=streams:
+                raise ValueError('Published iPhone pair changed the recording or cover')
+        return index,streams
+
+    try:
+        names,files,link,link_path = publish_take(media,PHOTO)
+        controls = compare_playback_key(g,stock_controls,state)
+        previous = {name:stream.getvalue() for name,stream in card_io.outputs.items()}
+        second_movie = replace(MOVIE,number=MOVIE.number+2)
+        second_photo = replace(PHOTO,number=PHOTO.number+2)
+        second_dir = args.output/'second'
+        second_dir.mkdir()
+        active_media = VirtualCamera(second_dir,fps=24)
+        sensor.reset()
+        sensor.photo_key = second_photo.key
+        recorder_key(g,second_movie.key)
+        u.mem_write(0xc18a6fea,b'\x02')
+        second_hooks = [hook(addr,service) for addr in native]
+        second_hooks.append(hook(w.SLEEP,lambda cpu,*_:cpu.emu_stop()))
+        try:
+            repeat_pc,repeat_handler,_ = run_capture('normal')
+        finally:
+            for h in second_hooks:
+                u.hook_del(h)
+        next_gen,next_photo,next_movie = struct.unpack('<3I',u.mem_read(state+live.SHUTTER_FRAME,12))
+        if (repeat_pc!=STOP or repeat_handler!=handler or commands!=[4,5,4,5] or modes!=[1,0,1,0] or
+                not next_gen or next_gen==generation or (next_photo,next_movie)!=(second_photo.key,second_movie.key) or
+                word(state+w.ACTIVE) or word(state+w.READY)!=1 or word(recorder_slot) or posts):
+            raise ValueError(f'Second take failed at {repeat_pc:#x}: modes={modes}, commands={commands}, '
+                             f'frame={(next_gen,next_photo,next_movie)}, first_generation={generation}, '
+                             f'expected_keys={(second_photo.key,second_movie.key)}, active={word(state+w.ACTIVE)}, '
+                             f'ready={word(state+w.READY)}, owner={word(recorder_slot):#x}, posts={posts}, '
+                             f'events={active_media.events}')
+        card_io.add_items([(second_movie,io.BytesIO(active_media.movie.read_bytes())),(second_photo,io.BytesIO())])
+        next_names,next_files,_,_ = publish_take(active_media,second_photo)
+        if set(names)&set(next_names) or any(card_io.outputs[n].getvalue()!=data for n,data in previous.items()):
+            raise ValueError('Second take changed files already published for the first take')
+        next_index,next_streams = verify_files(active_media,next_files)
+        second = dict(files=next_names,cover_frame=next_index,decoded=next_streams)
+        compare_playback_key(g,stock_controls,state)
         sensor.detach()
         u.mem_write(VIEW_KIND,b'\x03')
-        for address in (0x10351876,0x10348b18,w.SLOT):
+        for address in (0x10351876,0x10348b18):
             hook(address,service)
         selection = verify_cover_edit(card_io,card_service,report,state,media,args.output,args.format,
                                       existing_menu=g.state,return_to_shooting=lambda:u.mem_write(VIEW_KIND,b'\0'))
     finally:
         card_io.detach_services()
-    times,previews = read_clip(media.movie)
-    index = match_camera_cover(media.photo,previews)
-    if index!=media.shutter_frame or len(times)!=media.frames:
-        raise ValueError('JPEG and movie do not show the same take')
-    streams = media_fingerprint(media.movie)
-    if args.format in ('android','both'):
-        check_android(files[0].read_bytes(),media.photo.read_bytes(),media.movie.read_bytes(),'huawei')
-    if args.format in ('iphone','both'):
-        verify_pair(files[-1],files[-2],times[index])
-        if match_camera_cover(files[-1],previews)!=index or media_fingerprint(files[-2])!=streams:
-            raise ValueError('Published iPhone pair changed the recording or cover')
+    index,streams = verify_files(media,files)
     # A new CPU and RAM receive only the saved card preferences and original
     # media/link. Change the next shooting format before opening the old photo.
     cold = fresh_menu(dict(g.files))
@@ -261,9 +360,11 @@ def simulate(args):
     finally:
         cold_card.detach_services()
     reopened['next_capture_format'] = live_preferences.FORMATS[next_format]
-    return dict(package_sha256=hashlib.sha256(blob).hexdigest(),format=args.format,events=media.events,
+    return dict(package_sha256=hashlib.sha256(blob).hexdigest(),format=args.format,timing=args.timing,
+                stop_polls=stop_polls,retried_rejected_start=args.timing!='normal',events=media.events,
                 registered_task=hex(handler),mode_transitions=modes,elapsed_ms=media.elapsed_ms,
-                cover_frame=index,decoded=streams,files=names,playback_button=controls,cover_edit=selection,restart=reopened)
+                cover_frame=index,decoded=streams,files=names,second_take=second,playback_button=controls,
+                cover_edit=selection,restart=reopened)
 
 
 if __name__ == '__main__':
@@ -272,6 +373,8 @@ if __name__ == '__main__':
         parser.add_argument('--'+name,type=Path,required=True)
     parser.add_argument('--build-tag',required=True)
     parser.add_argument('--format',choices=('android','iphone','both'),default='both')
+    parser.add_argument('--timing',choices=('normal','shutter-deadline','stop-deadline','stop-timeout'),
+                        default='normal',help='Exercise recorder or shutter timing and retry a rejected start')
     args = parser.parse_args()
     result = simulate(args)
     (args.output/'capture.json').write_text(json.dumps(result,indent=2)+'\n',encoding='utf-8')
