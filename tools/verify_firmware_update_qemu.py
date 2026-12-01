@@ -776,7 +776,7 @@ def check_playback_navigation(session, initial_id, initial_reference, next_path,
     (session.out/'playback-navigation.json').write_text(json.dumps(steps, indent=2), encoding='utf-8')
 
 
-def check_playback_i_menu(session, expected_photo):
+def check_playback_i_menu(session, expected_photo, *, open_retouch=False):
     """Open the stock full-screen photo's i menu with the normal player event."""
     session.input(0x103ce96e, [0x251])
     session.run_for(2)
@@ -804,7 +804,16 @@ def check_playback_i_menu(session, expected_photo):
         session.run_for(1)
     else:
         raise ValueError('Could not focus Retouch with the stock i menu direction key')
+    if open_retouch:
+        session.input(0x103ce96e, [0x25b])
+        session.run_for(2)
+        result['page_after_ok'] = session.input(0x1046109a, [])['registers']['r0']
+        result['photo_after_ok'] = session.input(0x10465984, [0x3d10])['registers']['r0']
+        session.frame('playback-retouch-result')
     (session.out / 'playback-i-menu.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+    if open_retouch and (int(result['page_after_ok'], 16) != 0xc183fcd4
+                         or int(result['photo_after_ok'], 16) != expected_photo):
+        raise ValueError(f'Retouch did not open for the displayed photo: {result}')
 
 
 def inspect_stock_photo(session, photo_id,asset='photo', jpeg_reference=None, inspect_planes=False,
@@ -1154,6 +1163,8 @@ def main(argv=None):
                    help='Check the next indexed photo and return to the first with stock playback keys')
     p.add_argument('--check-playback-i-menu', action='store_true',
                    help="Index with the stock card worker and open the displayed photo's i menu")
+    p.add_argument('--open-playback-retouch', action='store_true',
+                   help='Also press OK on Retouch and require its submenu for the same photo')
     p.add_argument('--inspect-player-movie',help='Observe the indexed movie in stock playback, or open it through the Live row with --photo-editor and a modeled capture association')
     p.add_argument('--playback-from-liveview', action='store_true',
                    help='Start the stock playback test from the emulator shooting UI fixture instead of My Menu')
@@ -1212,6 +1223,8 @@ def main(argv=None):
     if a.check_playback_i_menu and (not a.playback_screen_reference or a.playback_key_probe
                                     or a.inspect_player_movie):
         p.error('--check-playback-i-menu requires a standalone stock photo screen comparison')
+    if a.open_playback_retouch and not a.check_playback_i_menu:
+        p.error('--open-playback-retouch requires --check-playback-i-menu')
     if a.inspect_stock_photo and (not a.index_playback_card or not a.playback_file
                                   or a.image or a.stock_video_start or (a.photo_record_probe and not a.playback_key_probe)):
         p.error('--inspect-stock-photo requires a standalone indexed stock JPEG or a stock playback key test')
@@ -1369,7 +1382,7 @@ def main(argv=None):
                 check_playback_navigation(s, int(photo['photo_id'], 16), a.playback_screen_reference,
                                           a.playback_neighbor[0], Path(a.playback_neighbor[1]))
             if a.check_playback_i_menu:
-                check_playback_i_menu(s, int(photo['photo_id'], 16))
+                check_playback_i_menu(s, int(photo['photo_id'], 16), open_retouch=a.open_playback_retouch)
             return
         if a.stock_video_start and a.playback_file:
             verify_card_file()
