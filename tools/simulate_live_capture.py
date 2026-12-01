@@ -6,12 +6,13 @@ import io
 import json
 import math
 from pathlib import Path, PureWindowsPath
+import struct
 import subprocess
 import sys
 import tempfile
 
 import av
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, TiffImagePlugin, TiffTags
 
 from live_photo_export import match_camera_cover, read_clip
 from live_media_checks import check_android, media_fingerprint, verify_pair
@@ -24,6 +25,38 @@ from z30_extensions.platform.z30_120 import StockImage
 FPS = 30
 RATE = 48000
 FRAME_SIZES = {'360p': (640, 360), '1080p': (1920, 1080), '2160p': (3840, 2160)}
+
+
+def camera_jpeg(image):
+    """Encode a synthetic camera frame and its own embedded playback thumbnail."""
+    full = io.BytesIO()
+    image.save(full, format='JPEG', quality=95)
+    preview = io.BytesIO()
+    with Image.open(full) as thumbnail:
+        thumbnail.thumbnail((160, 120))
+        thumbnail.save(preview, format='JPEG', quality=85)
+    thumbnail_bytes = preview.getvalue()
+    primary = TiffImagePlugin.ImageFileDirectory_v2()
+    primary[274], primary[34665] = 1, 0  # orientation, Exif directory offset
+    primary[34665] = 8 + len(primary.tobytes())
+    details = TiffImagePlugin.ImageFileDirectory_v2(group=34665)
+    for tag, value in ((0x9000, b'0232'), (0x9101, bytes([1,2,3,0])), (0xa000, b'0100')):
+        details[tag] = value
+        details.tagtype[tag] = TiffTags.UNDEFINED
+    details[0xa001] = 1  # sRGB
+    for tag, size in ((0xa002, image.width), (0xa003, image.height)):
+        details[tag] = size
+        details.tagtype[tag] = TiffTags.LONG
+    fields = details.tobytes()
+    thumb_offset = primary[34665] + len(fields)
+    thumb_dir = TiffImagePlugin.ImageFileDirectory_v2()
+    thumb_dir[259], thumb_dir[513], thumb_dir[514] = 6, 0, len(thumbnail_bytes)
+    thumb_dir[513] = thumb_offset + len(thumb_dir.tobytes())
+    # IFD0 has only inline fields, so its final four bytes link to IFD1.
+    directories = primary.tobytes()[:-4] + struct.pack('<I', thumb_offset) + fields + thumb_dir.tobytes()
+    exif = b'Exif\0\0II' + struct.pack('<HI', 42, 8) + directories + thumbnail_bytes
+    data = full.getvalue()
+    return data[:2] + b'\xff\xe1' + struct.pack('>H', len(exif) + 2) + exif + data[2:]
 
 
 def read_live_build(path, stock):
@@ -99,7 +132,7 @@ class VirtualCamera:
         while self.frames * 1000 < self.elapsed_ms * self.fps:
             exposure = self.scene(self.frames)
             if self.pending_photo:
-                exposure.save(self.photo,quality=95)
+                self.photo.write_bytes(camera_jpeg(exposure))
                 self.pending_photo = False
                 self.shutter_frame = self.frames
                 self.events.append(dict(event='photo exposure',frame=self.frames,time_ms=float(self.frames*1000/self.fps)))
@@ -184,7 +217,7 @@ def simulate(stock, image, report, output, cover_index, previous_cover_index=Non
             raise ValueError(f'Choose a cover in frames 0..{len(times)-1}')
         with av.open(str(camera.movie)) as container:
             chosen = next(frame for i,frame in enumerate(container.decode(video=0)) if i == frame_index)
-            chosen.to_image().save(path, quality=95)
+            path.write_bytes(camera_jpeg(chosen.to_image()))
         if match_camera_cover(path, previews) != frame_index:
             raise ValueError('Playback cover does not match its selected frame')
     use_decode_request = 'decode_request_site' in live.get('frame_save',{}) and not shutter_only

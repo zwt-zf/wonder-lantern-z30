@@ -3,7 +3,7 @@ import io
 import struct
 from pathlib import PureWindowsPath
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
 from unicorn import UC_HOOK_CODE
 from unicorn.arm_const import (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R4,
                                UC_ARM_REG_R5, UC_ARM_REG_LR, UC_ARM_REG_PC)
@@ -272,7 +272,7 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
     import av
     from live_photo_export import read_clip, match_camera_cover
     from native_live_frame_save import FrameSave
-    from simulate_live_capture import check_android, media_fingerprint, verify_pair
+    from simulate_live_capture import camera_jpeg, check_android, media_fingerprint, verify_pair
 
     guest = card.guest
     editor = report['features']['live_capture_trial']['photo_editor']
@@ -446,7 +446,7 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
         def decode(ordinal):
             with av.open(str(media.movie)) as stream:
                 frame = next(f for i,f in enumerate(stream.decode(video=0),1) if i==ordinal)
-                frame.to_image().save(jpeg,format='JPEG',quality=95)
+                jpeg.write(camera_jpeg(frame.to_image()))
         if existing_menu is not None:
             from live_player_navigation import select_cover_frame
             steps = playback_route.setdefault('frame_steps', [])
@@ -469,10 +469,19 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
                 def describe_cover(key):
                     if key != cover.key:
                         raise ValueError('Stock playback requested a different file after saving the cover')
-                    with Image.open(io.BytesIO(card.paths[cover.card_path][1].getvalue())) as image:
+                    data = card.paths[cover.card_path][1].getvalue()
+                    with Image.open(io.BytesIO(data)) as image:
                         image.load()
                         if image.format != 'JPEG':
                             raise ValueError('Stock playback requested a file with no JPEG image')
+                        thumb_dir = image.getexif().get_ifd(-1)  # Exif IFD1
+                        start = 6 + thumb_dir[513]  # TIFF starts after the Exif identifier
+                        embedded = image.info['exif'][start:start + thumb_dir[514]]
+                        image.thumbnail((160,120))
+                        with Image.open(io.BytesIO(embedded)) as thumb:
+                            if (thumb.size != image.size or
+                                    max(ImageStat.Stat(ImageChops.difference(thumb, image)).rms) > 12):
+                                raise ValueError('The embedded cover thumbnail differs from its selected frame')
                     preview.append(key)
                 confirm_cover(guest, MOVIE.key, save_action, lambda:page, card_task, card.items, describe_cover)
         saving_from_menu = activate is not None
