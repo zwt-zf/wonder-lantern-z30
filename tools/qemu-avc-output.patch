@@ -1,0 +1,205 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -26,6 +26,9 @@
+ #include "target/arm/cpu.h"
+ #include "system/runstate.h"
+ #include "z30-display-map.h"
++#ifdef Z30_AVC_PIXELS
++#include <libavcodec/avcodec.h>
++#endif
+ #include "nikon-z30-gpu.h"
+ #include "nikon-z30-isp-pixels.h"
+
+@@ -73,6 +76,14 @@
+     uint32_t driver_control[3];
+     bool recovery_profile;
+     bool jpeg_setup;
++#ifdef Z30_AVC_PIXELS
++    bool avc_output_test;
++    bool avc_output_armed;
++    uint32_t avc_pictures[13];
++    uint32_t avc_picture_index;
++    uint32_t avc_input_capacity;
++    uint32_t avc_chroma_offset;
++#endif
+     bool avc_control_test;
+     uint32_t avc_control;
+     uint32_t avc_reset;
+@@ -2265,6 +2276,121 @@
+                  (s->copy_regs[ch][8] & 0xf) && (s->copy_regs[ch][6] & 2));
+ }
+
++#ifdef Z30_AVC_PIXELS
++/* Experimental 1080p playback surface: linear NV12, with the chroma
++ * plane after 1088 luma lines. The Nikon display layout is unconfirmed. */
++#define Z30_AVC_PICTURE_BYTES (1920u * 1088 * 3 / 2)
++
++static bool z30_avc_store_picture(Z30LabState *s, unsigned slot,
++                                  const AVFrame *frame)
++{
++    uint32_t base = s->avc_pictures[slot];
++    if ((frame->flags & AV_FRAME_FLAG_CORRUPT) || frame->decode_error_flags ||
++        (frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P) ||
++        frame->width != 1920 || frame->height != 1080 ||
++        frame->linesize[0] < 1920 || frame->linesize[1] < 960 || frame->linesize[2] < 960) {
++        return false;
++    }
++
++    g_autofree uint8_t *surface = g_malloc0(Z30_AVC_PICTURE_BYTES);
++    for (unsigned y = 0; y < 1080; y++) {
++        memcpy(surface + y * 1920, frame->data[0] + y * frame->linesize[0], 1920);
++    }
++    for (unsigned y = 0; y < 540; y++) {
++        uint8_t *row = surface + (1088 + y) * 1920;
++        for (unsigned x = 0; x < 960; x++) {
++            row[x * 2] = frame->data[1][y * frame->linesize[1] + x];
++            row[x * 2 + 1] = frame->data[2][y * frame->linesize[2] + x];
++        }
++    }
++    cpu_physical_memory_write(base, surface, Z30_AVC_PICTURE_BYTES);
++    fprintf(stderr, "Z30_AVC_PICTURE slot=%u base=%08x width=1920 height=1080 layout=NV12\n",
++            slot, base);
++    return true;
++}
++
++/* Process the first contiguous DMA submission after the native start.
++ * Do not flush an incomplete access unit or delayed pictures. Stop at
++ * the registered surface count so pending pictures cannot be overwritten. */
++static void z30_avc_receive(Z30LabState *s, uint32_t dst, uint32_t len)
++{
++    uint32_t base = s->avc_input_base[0];
++    if (!s->avc_output_armed || dst < base || dst - base >= 4096) {
++        return;
++    }
++    uint64_t used = (uint64_t)dst - base + len;
++    if (!base || s->avc_chroma_offset != 1920 * 1088 ||
++        used > s->avc_input_capacity || used > 8 * MiB ||
++        !z30_display_ram_range(base, used)) {
++        return;
++    }
++    for (unsigned i = 0; i < ARRAY_SIZE(s->avc_pictures); i++) {
++        uint32_t address = s->avc_pictures[i];
++        if (!z30_display_ram_range(address, Z30_AVC_PICTURE_BYTES) ||
++            (i && address != (uint64_t)s->avc_pictures[i - 1] + Z30_AVC_PICTURE_BYTES) ||
++            ((uint64_t)base < (uint64_t)address + Z30_AVC_PICTURE_BYTES &&
++             (uint64_t)address < (uint64_t)base + s->avc_input_capacity)) {
++            return;
++        }
++    }
++    g_autofree uint8_t *bytes = g_malloc0(used + AV_INPUT_BUFFER_PADDING_SIZE);
++    cpu_physical_memory_read(base, bytes, used);
++    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
++    AVCodecContext *context = avcodec_alloc_context3(codec);
++    AVCodecParserContext *parser = av_parser_init(AV_CODEC_ID_H264);
++    AVFrame *frame = av_frame_alloc();
++    AVPacket *packet = av_packet_alloc();
++    unsigned slot = 0;
++
++    if (!codec || !context || !parser || !frame || !packet) {
++        goto finish;
++    }
++    context->max_pixels = 1920 * 1088;
++    context->thread_count = 1;
++    context->err_recognition = AV_EF_EXPLODE;
++    if (avcodec_open2(context, codec, NULL) < 0) {
++        goto finish;
++    }
++    for (unsigned pos = 0; pos < used && slot < ARRAY_SIZE(s->avc_pictures); ) {
++        int consumed = av_parser_parse2(parser, context, &packet->data, &packet->size,
++                                        bytes + pos, used - pos, AV_NOPTS_VALUE,
++                                        AV_NOPTS_VALUE, pos);
++        if (consumed < 0 || (!consumed && !packet->size)) {
++            break;
++        }
++        pos += consumed;
++        if (!packet->size) {
++            continue;
++        }
++        if (avcodec_send_packet(context, packet) < 0) {
++            break;
++        }
++        while (slot < ARRAY_SIZE(s->avc_pictures)) {
++            int result = avcodec_receive_frame(context, frame);
++            if (result == AVERROR(EAGAIN)) {
++                break;
++            }
++            if (result < 0 || !z30_avc_store_picture(s, slot, frame)) {
++                goto finish;
++            }
++            slot++;
++            av_frame_unref(frame);
++        }
++    }
++finish:
++    if (slot) {
++        s->avc_output_armed = false;
++    }
++    av_packet_free(&packet);
++    av_frame_free(&frame);
++    if (parser) {
++        av_parser_close(parser);
++    }
++    avcodec_free_context(&context);
++}
++
++#endif
++
+ static void z30_copy_complete(void *opaque)
+ {
+     Z30LabState *s = opaque;
+@@ -2282,6 +2408,9 @@
+         if (prefix < len) { cpu_physical_memory_read(src + prefix, buf + prefix, len - prefix); }
+         cpu_physical_memory_write(dst, buf, len);
+         g_free(buf);
++#ifdef Z30_AVC_PIXELS
++        z30_avc_receive(s, dst, len);
++#endif
+         s->copy_pending[ch] = false;
+         r[0] = 0;
+         r[8] = (r[8] & ~0xfU) | 8;
+@@ -3389,6 +3518,35 @@
+     if (!s->avc_control_test || size != 4) {
+         return false;
+     }
++#ifdef Z30_AVC_PIXELS
++    if (s->avc_output_test) {
++        switch (addr) {
++        case 0x24070490:
++            s->avc_output_armed = false;
++            memset(s->avc_pictures, 0, sizeof(s->avc_pictures));
++            s->avc_picture_index = UINT32_MAX;
++            s->avc_input_capacity = 0;
++            break;
++        case 0x24070494:
++            s->avc_input_capacity = value;
++            break;
++        case 0x240704d4:
++            s->avc_chroma_offset = value;
++            break;
++        case 0x24070438:
++            s->avc_picture_index = value;
++            break;
++        case 0x2407043c:
++            if (s->avc_picture_index < ARRAY_SIZE(s->avc_pictures)) {
++                s->avc_pictures[s->avc_picture_index] = value;
++            }
++            break;
++        case 0x24070454:
++            s->avc_output_armed = (value == 2);
++            break;
++        }
++    }
++#endif
+     switch (addr) {
+     case 0x240704f0:
+         s->avc_control = value;
+@@ -3845,6 +4003,9 @@
+         s->image_process_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_image_process_tick, s);
+         s->image_drain_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_image_drain_tick, s);
+         s->mvd_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_mvd_complete, s);
++#ifdef Z30_AVC_PIXELS
++        s->avc_output_test = g_strcmp0(getenv("Z30_AVC_OUTPUT_TEST"), "1") == 0;
++#endif
+         s->avc_control_test = g_strcmp0(getenv("Z30_AVC_PLAYBACK_TEST"), "1") == 0;
+         s->playback_scale_test = g_strcmp0(getenv("Z30_PLAYBACK_SCALE_TEST"), "1") == 0;
+         s->jpeg_transfer_rows_test = g_strcmp0(getenv("Z30_JPEG_TRANSFER_ROWS_TEST"), "1") == 0;

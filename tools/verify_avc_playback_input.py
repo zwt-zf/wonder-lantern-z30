@@ -51,7 +51,66 @@ def compare_pictures(data, reference):
     return dict(width=pictures[0].width, height=pictures[0].height, pictures=matches)
 
 
-def inspect_avc_input(session, reference):
+def inspect_picture_buffers(session, reference, log_offset, submitted):
+    """Read the model's linear NV12 output back from Nikon's registered slots."""
+    import av
+
+    with (session.out / 'devices.log').open('rb') as events:
+        events.seek(log_offset)
+        trace = events.read()
+    slots = {}
+    selected = None
+    chroma_offset = None
+    output = []
+    for line in trace.splitlines():
+        register = re.fullmatch(rb'Z30_AVC_SETUP W 240704(38|3c|d4) ([0-9a-f]{8})', line)
+        if register:
+            value = int(register[2], 16)
+            if register[1] == b'38':
+                selected = value
+            elif register[1] == b'3c':
+                slots[selected] = value
+            else:
+                chroma_offset = value
+        write = re.fullmatch(rb'Z30_AVC_PICTURE slot=(\d+) base=([0-9a-f]+) width=1920 height=1080 layout=NV12', line)
+        if write:
+            slot, address = int(write[1]), int(write[2], 16)
+            if slot != len(output) or slot >= 13 or slots.get(slot) != address:
+                raise ValueError('Decoded output did not use the registered picture slot')
+            output.append(address)
+    if len(output) < 2 or chroma_offset != 1920 * 1088:
+        raise ValueError('Missing consecutive 1080p decoder surfaces or original chroma offset')
+    decoder = av.CodecContext.create('h264', 'r')
+    decoder.thread_count = 1
+    # More bytes can follow this DMA. Neither parser nor decoder is at EOF.
+    complete = sum(len(decoder.decode(packet)) for packet in decoder.parse(submitted))
+    if len(output) != min(complete, 13):
+        raise ValueError(f'The first submission produced {complete} ready pictures but {len(output)} slots were written')
+
+    matches = []
+    with av.open(str(reference)) as movie:
+        frames = enumerate(movie.decode(video=0), 1)
+        expected = next(((n, f) for n, f in frames if f.key_frame), None)
+        for slot, address in enumerate(output):
+            if expected is None:
+                raise ValueError('The decoder produced more pictures than the reference contains')
+            number, frame = expected
+            if frame.is_corrupt or (frame.width, frame.height) != (1920, 1080):
+                raise ValueError('Invalid reference for the 1080p decoder output')
+            surface = session.remote.memory(address, chroma_offset + 1920 * 540)
+            chroma = surface[chroma_offset:]
+            digest = hashlib.sha256(surface[:1920 * 1080])
+            digest.update(chroma[::2])
+            digest.update(chroma[1::2])
+            if digest.hexdigest() != picture_hash(frame):
+                raise ValueError(f'Picture slot {slot} differs from reference frame {number}')
+            matches.append(dict(slot=slot, address=hex(address), frame=number, pts=frame.pts,
+                                sha256=digest.hexdigest()))
+            expected = next(frames, None)
+    (session.out / 'avc-output.json').write_text(json.dumps(matches, indent=2), encoding='utf-8')
+
+
+def inspect_avc_input(session, reference, *, check_output=False):
     log = session.out / 'devices.log'
     offset = log.stat().st_size
     try:
@@ -85,6 +144,8 @@ def inspect_avc_input(session, reference):
                 result = compare_pictures(data, reference)
                 result.update(ring=hex(base), transfer_bytes=count, inspected_bytes=len(data))
                 (session.out / 'avc-input.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+                if check_output:
+                    inspect_picture_buffers(session, reference, offset, data)
                 return
             if attempt < 30:
                 session.run_for(.5)

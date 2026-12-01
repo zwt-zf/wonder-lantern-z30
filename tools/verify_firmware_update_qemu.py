@@ -1212,6 +1212,8 @@ def main(argv=None):
     p.add_argument('--inspect-player-movie',help='Observe the indexed movie in stock playback, or open it through the Live row with --photo-editor and a modeled capture association')
     p.add_argument('--avc-input-reference', type=Path,
                    help='Open the indexed short film and compare two pictures decoded from guest RAM with the local MP4')
+    p.add_argument('--check-avc-output', action='store_true',
+                   help='Read decoded 1080p pictures from the registered output buffers and compare them with the movie')
     p.add_argument('--playback-from-liveview', action='store_true',
                    help='Start the stock playback test from the emulator shooting UI fixture instead of My Menu')
     p.add_argument('--prepare-playback-card','--mount-card', action='store_true',
@@ -1267,6 +1269,8 @@ def main(argv=None):
                                 not Path(a.playback_neighbor[1]).is_file()):
         p.error('--playback-neighbor requires a standalone screen comparison and a second local JPEG')
     editor_from_preview = a.photo_editor and a.open_playback_retouch
+    if a.check_avc_output and not a.avc_input_reference:
+        p.error('--check-avc-output requires --avc-input-reference')
     if a.playback_cover_frame is not None and not (a.playback_cover_frame > 0 and editor_from_preview
                                                   and a.avc_input_reference and a.playback_screen_reference):
         p.error('--playback-cover-frame needs a positive frame number and both photo and movie references in the editor test')
@@ -1330,6 +1334,8 @@ def main(argv=None):
                           'Z30_JPEG_TRANSFER_ROWS_TEST', 'Z30_LCD_SCANOUT_TEST')}
         if a.avc_input_reference:
             device_options['Z30_AVC_PLAYBACK_TEST'] = '1'
+        if a.check_avc_output:
+            device_options['Z30_AVC_OUTPUT_TEST'] = '1'
     if a.assisted_capture_start:
         # The no-lens sensor peer and timing inputs from the emulator's capture_start.py.
         device_options = {name: '1' for name in (
@@ -1421,7 +1427,7 @@ def main(argv=None):
                 from verify_avc_playback_input import inspect_avc_input
                 if active() != 0xc183f494 or int(s.input(0x10465984, [0x3d10])['registers']['r0'], 16) != movie:
                     raise ValueError('The stock player did not select the requested short film')
-                inspect_avc_input(s, a.avc_input_reference)
+                inspect_avc_input(s, a.avc_input_reference, check_output=a.check_avc_output)
             return
         if a.publication_reference:
             from qemu_live_card import verify_publication,verify_menu_change
@@ -1628,7 +1634,7 @@ def main(argv=None):
                     (s.out/'linked-movie-preview.json').write_text(json.dumps(comparison,indent=2),encoding='utf-8')
                     if a.avc_input_reference:
                         from verify_avc_playback_input import inspect_avc_input
-                        inspect_avc_input(s, a.avc_input_reference)
+                        inspect_avc_input(s, a.avc_input_reference, check_output=a.check_avc_output)
                     if a.start_editor_movie:
                         s.input(0x103ce96e, [0x25b])
                         s.run_for(0.35)
