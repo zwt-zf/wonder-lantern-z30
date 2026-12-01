@@ -276,30 +276,16 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
     guest = card.guest
     editor = report['features']['live_capture_trial']['photo_editor']
     action = int(editor['action'],16)
-    if existing_menu is not None:
-        from z30_extensions.features.live_photo_editor import ACCEPT
-        def word(addr):
-            return int.from_bytes(guest.u.mem_read(addr,4),'little')
-        metadata = word(int(editor['page'],16)+40)
-        row = editor['row']
-        if (word(metadata+20) & 0xffff) != row+1:
-            raise ValueError('The installed Retouch menu lacks its Live row')
-        table = word(word(metadata+16)+4*row)
-        handlers = {}
-        for i in range(100):
-            event, handler = struct.unpack('<2I',guest.u.mem_read(table+16*i,8))
-            if event == 0x31e:
-                break
-            if event in ACCEPT:
-                handlers[event] = handler
-        if set(handlers)!=set(ACCEPT) or set(handlers.values())!={action|1}:
-            raise ValueError('Retouch selection is not bound to the card editor')
-        action = handlers[ACCEPT[0]]
     selected = int(editor['selected_property'],16)
-    player = FrameSave(guest,report,existing_menu=existing_menu)
-    menu = report['features'].get('menu_framework') or report['features']['shutter_sound']
     guest.seed(selected)
     Context.set(guest,selected,PHOTO.key)
+    playback_route = {}
+    if existing_menu is not None:
+        from live_retouch_menu import enter_retouch
+        action, route = enter_retouch(guest,PHOTO.key,action)
+        playback_route['playback_route'] = route
+    player = FrameSave(guest,report,existing_menu=existing_menu)
+    menu = report['features'].get('menu_framework') or report['features']['shutter_sound']
     preview = []
     returned = []
     page = int(editor['fallback_page'],16)
@@ -500,7 +486,7 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
             path.write_bytes(data)
             reopened[key]=path.relative_to(destination).as_posix()
     if cold:
-        return dict(selected_frame=index,frames=len(times),complete_audio_and_video=True,
+        return dict(**playback_route,selected_frame=index,frames=len(times),complete_audio_and_video=True,
                     restored_off=start_mode==0,formats=formats,reopened_cover=reopened,
                     rejected=['missing record','short record','bad checksum','replaced JPEG','replaced MP4'])
     # Exercise the ordinary entry immediately after the edit. The scheduler
@@ -522,7 +508,7 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
     scan_body_key(guest,0,0,worker.MOVIE,0)
     if not any(guest.u.mem_read(state+worker.ACTIVE,4)) or posted!=[1]:
         raise ValueError('Red button failed to queue another take after the saved cover')
-    return dict(selected_frame=index, original_frame=media.shutter_frame, seconds=float(times[index]),
+    return dict(**playback_route,selected_frame=index, original_frame=media.shutter_frame, seconds=float(times[index]),
                 frames=len(times), complete_audio_and_video=True, repeat_shooting_restored=True,
                 next_capture_queued=True, rejected_playback_returned_to_retouch=True,
                 cancelled_without_writing=cancelled,
