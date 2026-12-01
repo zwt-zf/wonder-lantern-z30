@@ -1,0 +1,80 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -68,6 +68,9 @@
+     uint32_t serial_config[11][0x68 / 4];
+     uint32_t driver_control[3];
+     bool recovery_profile;
++    bool jpeg_setup;
++    bool jpeg_reset_busy;
++    uint32_t jpeg_setup_regs[0x500 / 4];
+     bool graphics_profile;
+     Z30GPU *gpu;
+     uint32_t display_regs[0xc000 / 4];
+@@ -3137,8 +3140,51 @@
++/* Opt-in C1.20 JPEG configuration probe. Startup clears channel fields,
++ * sets bit 31 in the request register, then polls the separate busy bit.
++ * Job submission, IRQ and output pixels remain with the unknown device. */
++static bool z30_jpeg_setup_access(Z30LabState *s, hwaddr addr, unsigned size,
++                                  bool write, uint64_t *value)
++{
++    if (!s->jpeg_setup || size != 4 || (addr & 3) ||
++        addr < 0x24072000 || addr >= 0x24072500) {
++        return false;
++    }
++    unsigned off = addr - 0x24072000;
++    uint32_t *reg = &s->jpeg_setup_regs[off / 4];
++    if (off == 0x004) {
++        if (write && *value != 0x80000000U) {
++            return false;
++        }
++        if (write) {
++            s->jpeg_reset_busy = true;
++        } else {
++            *value = 0;
++        }
++    } else if (off == 0x488 && !write) {
++        *value = s->jpeg_reset_busy ? 0x80000000U : 0;
++        s->jpeg_reset_busy = false;
++    } else if (off == 0x400 || off == 0x404 ||
++               (write && (off == 0 || off == 0x024 || off == 0x028 ||
++                off == 0x408 || off == 0x430 || off == 0x434 || off == 0x440 ||
++                off == 0x450 || off == 0x454 || off == 0x458 || off == 0x484 ||
++                off == 0x490 || off == 0x494 || off == 0x4b0 || off == 0x4e0))) {
++        if (write) {
++            *reg = *value;
++        } else {
++            *value = *reg;
++        }
++    } else {
++        return false;
++    }
++    fprintf(stderr, "Z30_JPEG_SETUP %c %03x %08x\n",
++            write ? 'W' : 'R', off, (uint32_t)*value);
++    return true;
++}
++
+ static uint64_t z30_unknown_read(void *opaque, hwaddr addr, unsigned size)
+ {
+     Z30LabState *s = opaque;
+     int index = z30_early_index(addr);
+     uint64_t fill_value = 0;
++    if (z30_jpeg_setup_access(s, addr, size, false, &fill_value)) { return fill_value; }
+     if (z30_exmcu_access(s, addr, size, false, &fill_value)) { return fill_value; }
+     if (z30_capture_control_access(s, addr, size, false, &fill_value)) { return fill_value; }
+     if (z30_capture_irq_access(s, addr, size, false, &fill_value)) { return fill_value; }
+@@ -3242,6 +3288,7 @@
+ static void z30_unknown_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+ {
+     Z30LabState *s = opaque;
++    if (z30_jpeg_setup_access(s, addr, size, true, &value)) { return; }
+     if (z30_capture_control_access(s, addr, size, true, &value)) { return; }
+     if (z30_exmcu_access(s, addr, size, true, &value)) { return; }
+     if (z30_capture_irq_access(s, addr, size, true, &value)) { return; }
+@@ -3476,6 +3523,7 @@
+         s->image_process_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_image_process_tick, s);
+         s->image_drain_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_image_drain_tick, s);
+         s->mvd_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_mvd_complete, s);
++        s->jpeg_setup = g_strcmp0(getenv("Z30_JPEG_SETUP_TEST"), "1") == 0;
+         s->mvd_complete_test = g_strcmp0(getenv("Z30_MVD_COMPLETE_TEST"), "1") == 0;
+         s->channel_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_channel_expire, s);
+         fprintf(stderr, "Z30_RECOVERY_HYPOTHESIS absent_flash_12020000_13ffffff=erased_ff; original_payload_unchanged\n");

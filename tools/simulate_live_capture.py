@@ -56,6 +56,15 @@ def camera_jpeg(image):
     directories = primary.tobytes()[:-4] + struct.pack('<I', thumb_offset) + fields + thumb_dir.tobytes()
     exif = b'Exif\0\0II' + struct.pack('<HI', 42, 8) + directories + thumbnail_bytes
     data = full.getvalue()
+    # In the stock playback test only the word-aligned header length
+    # preserved every byte through EOI. Padding follows the thumbnail,
+    # outside its recorded length, and leaves the main scan intact.
+    tables = 2
+    while data[tables] == 0xff and 0xe0 <= data[tables + 1] <= 0xef:
+        tables += 2 + int.from_bytes(data[tables + 2:tables + 4], 'big')
+    if data[tables:tables + 2] != b'\xff\xdb':
+        raise ValueError('Expected coding tables after the JPEG application segments')
+    exif += bytes(-(tables - 2 + 4 + len(exif)) % 4)
     return data[:2] + b'\xff\xe1' + struct.pack('>H', len(exif) + 2) + exif + data[2:]
 
 

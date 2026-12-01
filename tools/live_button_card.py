@@ -556,7 +556,7 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
             raise ValueError('The newly saved cover could not reopen its own movie and format')
         second = CardItem(108,'NIKON',13,'DSC_',0)
         second_index=5
-        _,second_paths,_ = save_checked(second,second_index)
+        second_jpeg,second_paths,_ = save_checked(second,second_index)
         second_link=f'A:\\DCIM\\R{second.key>>5:07X}.WLL'
         if second_link not in card.outputs:
             raise ValueError('The second edit did not create a link for its own cover')
@@ -569,6 +569,7 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
         reopened = dict(selected_frame=second_index,seconds=float(times[second_index]),
                         files=[p.relative_to(destination).as_posix() for p in second_paths])
         for key,name,data in [('photo',cover.card_path,jpeg),
+                              ('second_photo',second.card_path,second_jpeg),
                               ('link',edited_link,card.outputs[edited_link].getvalue())]:
             path = destination.joinpath('reselected',*PureWindowsPath(name).parts[1:])
             path.parent.mkdir(parents=True,exist_ok=True)

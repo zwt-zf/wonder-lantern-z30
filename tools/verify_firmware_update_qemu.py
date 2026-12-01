@@ -11,6 +11,7 @@ the version page does not establish that a camera can reinstall its firmware.
 """
 import argparse
 import hashlib
+import io
 import json
 import re
 import struct
@@ -600,17 +601,70 @@ def player_observer(events):
     return tuple(stages),observe
 
 
-def movie_display_verdict(stages,movie):
+def display_verdict(stages, item):
     checked=None
     for hit in stages:
         if hit['stage']=='metadata_flags_check':
             checked=hit['file']
-        elif hit['stage']=='display_allowed' and checked==hex(movie):
+        elif hit['stage']=='display_allowed' and checked==hex(item):
             return bool(int(hit['r0'],16))
     return None
 
 
-def inspect_stock_photo(session, photo_id,asset='photo'):
+def inspect_jpeg_input(remote, trace, reference):
+    """Compare the JPEG submitted by stock playback to a codestream in the card file."""
+    from PIL import Image
+
+    inputs = re.findall(rb'^Z30_JPEG_SETUP W 440 ([0-9a-f]{8})$', trace, re.M)
+    if not inputs:
+        raise ValueError('Stock playback did not supply a JPEG input address')
+    address = int(inputs[-1], 16)
+    prefix = remote.memory(address, 128)
+    if not prefix.startswith(b'\xff\xd8\xff\xdb'):
+        raise ValueError('Expected the stock playback stream to begin with SOI and DQT')
+    data = reference.read_bytes()
+    offset = data.find(prefix[2:])
+    if offset < 0 or data.find(prefix[2:], offset + 1) >= 0:
+        raise ValueError('Could not identify a unique coding-table prefix in the reference')
+    # Skip length-delimited headers. An EOI-like byte pair inside a table
+    # cannot end the image. Entropy data escapes FF and permits restart markers.
+    pos = offset
+    while pos < len(data) - 1:
+        if data[pos] != 0xff:
+            raise ValueError('Malformed JPEG marker in card reference')
+        marker = data[pos + 1]
+        if marker == 0xd9:
+            break
+        if marker == 0xff:
+            pos += 1
+            continue
+        length = int.from_bytes(data[pos + 2:pos + 4], 'big')
+        if length < 2:
+            raise ValueError('Invalid JPEG marker length')
+        pos += 2 + length
+        if marker == 0xda:
+            boundary = re.search(rb'\xff+(?![\x00\xd0-\xd7\xff])', memoryview(data)[pos:])
+            if boundary is None:
+                raise ValueError('Unterminated JPEG scan')
+            pos += boundary.start()
+    else:
+        raise ValueError('Missing JPEG end marker')
+    expected = b'\xff\xd8' + data[offset:pos + 2]
+    submitted = remote.memory(address, len(expected))
+    if submitted != expected:
+        first = next(i for i,(actual,wanted) in enumerate(zip(submitted,expected)) if actual != wanted)
+        raise ValueError(f'JPEG input differs at byte {first}/{len(expected)}: '
+                         f'guest {submitted[first:first+12].hex()}, card {expected[first:first+12].hex()}')
+    with Image.open(io.BytesIO(submitted)) as stream, Image.open(io.BytesIO(data)) as photo:
+        rgb = stream.convert('RGB')
+        same = rgb.size == photo.size and rgb.tobytes() == photo.convert('RGB').tobytes()
+        return dict(address=hex(address), file_table_offset=offset, bytes=len(submitted),
+                    jpeg_sha256=hashlib.sha256(submitted).hexdigest(), decoded_size=rgb.size,
+                    photo_size=photo.size, same_pixels_as_primary=same,
+                    reference_sha256=hashlib.sha256(data).hexdigest())
+
+
+def inspect_stock_photo(session, photo_id,asset='photo', jpeg_reference=None):
     """Request the indexed item from stock Retouch and record what the player accepted."""
     def call(address, args=()):
         return int(session.input(address, list(args))['registers']['r0'], 16)
@@ -631,19 +685,28 @@ def inspect_stock_photo(session, photo_id,asset='photo'):
     try:
         session.input(0x1051d0d4, [], seconds=90, observe=stages, capture=observe)
         evidence['refresh_returned'] = True
-    finally:
+    except Exception as exc:
         # If the stock call timed out, leave the guest paused and preserve the
         # last completed stage. Issuing another GUI call would change that state.
-        if not evidence['refresh_returned']:
-            with device_log.open('rb') as log:
-                log.seek(start_offset)
-                for line in log:
-                    if b'Z30_LAB_UNMODELED' in line:
-                        evidence['emulator_stop']=line.decode('ascii',errors='replace').strip()
-                        break
+        with device_log.open('rb') as log:
+            log.seek(start_offset)
+            trace = log.read()
+        stop = next((line for line in trace.splitlines() if b'Z30_LAB_UNMODELED' in line), b'')
+        if stop:
+            evidence['emulator_stop'] = stop.decode('ascii',errors='replace')
+        signature = b'write addr=0x24072004 size=4 value=0x00000001 pc=0x101a0650'
+        if not isinstance(exc, RuntimeError) or not jpeg_reference or signature not in stop:
+            raise
+        if display_verdict(evidence['stages'], photo_id) is not True:
+            raise ValueError('The stock player did not accept the requested JPEG before submission') from exc
+        evidence['jpeg_input'] = inspect_jpeg_input(session.remote, trace, jpeg_reference)
+        return
+    finally:
         if asset=='movie':
-            evidence['display_allowed']=movie_display_verdict(evidence['stages'],photo_id)
+            evidence['display_allowed']=display_verdict(evidence['stages'],photo_id)
         report.write_text(json.dumps(evidence, indent=2), encoding='utf-8')
+    if jpeg_reference:
+        raise ValueError('Stock refresh returned without the expected JPEG submission stop')
     session.run_for(2)
     evidence.update(selected=hex(call(0x10465984, [0x3d10])), page=hex(call(0x1046109a)))
     report.write_text(json.dumps(evidence, indent=2), encoding='utf-8')
@@ -780,7 +843,7 @@ def verify_editor_retry(s, report, photo_id, movie_path, *, from_card=False,writ
                 stop=next((line for line in stream if b'Z30_LAB_UNMODELED' in line),None)
             if stop:
                 evidence['emulator_stop']=stop.decode('ascii',errors='replace').strip()
-            evidence['display_allowed']=movie_display_verdict(evidence['stages'],movie_id)
+            evidence['display_allowed']=display_verdict(evidence['stages'],movie_id)
             (s.out/'editor-player.json').write_text(json.dumps(evidence,indent=2))
         if not all(evidence[key] for key in ('row_invoked','selected_movie','refresh_requested')):
             raise RuntimeError('The cover row did not send this movie to the player')
@@ -925,6 +988,7 @@ def main(argv=None):
     p.add_argument('--playback-reference', type=Path, help='Compare the full stock file read with this local JPEG')
     p.add_argument('--inspect-stock-photo', action='store_true',
                    help='Select an indexed JPEG from stock Retouch and capture the result; optionally run the physical key test first')
+    p.add_argument('--inspect-jpeg-input', type=Path, help='Compare the stopped stock JPEG input to this local DCF photo')
     p.add_argument('--inspect-player-movie',help='Observe the indexed movie in stock playback, or open it through the Live row with --photo-editor and a modeled capture association')
     p.add_argument('--playback-from-liveview', action='store_true',
                    help='Start the stock playback test from the emulator shooting UI fixture instead of My Menu')
@@ -970,6 +1034,8 @@ def main(argv=None):
         p.error('--assisted-capture-start requires an indexed card and a stock movie or photo button experiment')
     if a.playback_from_liveview and not (a.inspect_stock_photo or a.playback_key_probe):
         p.error('--playback-from-liveview requires a playback test')
+    if a.inspect_jpeg_input and (not a.inspect_stock_photo or a.image or not a.inspect_jpeg_input.is_file()):
+        p.error('--inspect-jpeg-input requires a local JPEG reference and a stock photo inspection')
     if a.inspect_stock_photo and (not a.index_playback_card or not a.playback_file
                                   or a.image or a.stock_video_start or (a.photo_record_probe and not a.playback_key_probe)):
         p.error('--inspect-stock-photo requires a standalone indexed stock JPEG or a stock playback key test')
@@ -1112,7 +1178,7 @@ def main(argv=None):
             s.write_audit()
         if a.inspect_stock_photo and not a.playback_key_probe:
             photo = verify_card_file()
-            inspect_stock_photo(s, int(photo['photo_id'], 16))
+            inspect_stock_photo(s, int(photo['photo_id'], 16), jpeg_reference=a.inspect_jpeg_input)
             return
         if a.stock_video_start and a.playback_file:
             verify_card_file()
@@ -1185,7 +1251,7 @@ def main(argv=None):
             if a.playback_file:
                 photo = verify_card_file()
                 if a.inspect_stock_photo:
-                    inspect_stock_photo(s, int(photo['photo_id'], 16))
+                    inspect_stock_photo(s, int(photo['photo_id'], 16), jpeg_reference=a.inspect_jpeg_input)
         if a.playback_key_probe and not a.photo_record_probe:
             playback_press()
             return
