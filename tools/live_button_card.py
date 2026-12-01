@@ -3,6 +3,7 @@ import io
 import struct
 from pathlib import PureWindowsPath
 
+from PIL import Image
 from unicorn import UC_HOOK_CODE
 from unicorn.arm_const import (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R4,
                                UC_ARM_REG_R5, UC_ARM_REG_LR, UC_ARM_REG_PC)
@@ -294,11 +295,19 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
         guest.u.reg_write(UC_ARM_REG_R0,value)
         guest.u.reg_write(UC_ARM_REG_PC,guest.u.reg_read(UC_ARM_REG_LR))
     def select(cpu,*_):
-        if cpu.reg_read(UC_ARM_REG_R0)!=selected:
+        key = cpu.reg_read(UC_ARM_REG_R0)
+        if saving_from_menu and key == 0x3d19:
+            address, size = guest.properties[key]
+            cpu.mem_write(address, cpu.reg_read(UC_ARM_REG_R1).to_bytes(size,'little'))
+            ui_result(1)
+            return
+        if key!=selected:
             raise ValueError('Unexpected playback property')
         Context.set(guest,selected,cpu.reg_read(UC_ARM_REG_R1))
         ui_result(1)
     def refresh(*_):
+        if saving_from_menu:
+            return  # let the stock refresh choose the file and playback page
         address,length = guest.properties[selected]
         preview.append(int.from_bytes(guest.u.mem_read(address,length),'little'))
         ui_result(0)
@@ -457,7 +466,15 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
                 def card_task():
                     if not delayed_write:
                         service.write_cover(cover.card_path,jpeg.getvalue())
-                confirm_cover(guest, MOVIE.key, save_action, lambda:page, card_task)
+                def describe_cover(key):
+                    if key != cover.key:
+                        raise ValueError('Stock playback requested a different file after saving the cover')
+                    with Image.open(io.BytesIO(card.paths[cover.card_path][1].getvalue())) as image:
+                        image.load()
+                        if image.format != 'JPEG':
+                            raise ValueError('Stock playback requested a file with no JPEG image')
+                    preview.append(key)
+                confirm_cover(guest, MOVIE.key, save_action, lambda:page, card_task, card.items, describe_cover)
         saving_from_menu = activate is not None
         try:
             job = player.save(MOVIE.key,cover.key,ordinal=index+1,next_ordinal=len(times),decode_frame=decode,
@@ -472,12 +489,13 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
             picked = guest.call(0x10465984,(selected,))
             new_preview = preview[original_previews:]
             show_cover = 'saved_cover_action' in editor and not delayed_write
-            if (returned[original_page_count:] != [(3,57),(3,23)] or
+            visits = returned[original_page_count:]
+            if (visits != [(3,57),(3,23)] + ([(3,1)] if show_cover else []) or
                     picked != (cover.key if show_cover else MOVIE.key) or
                     new_preview != ([cover.key] if show_cover else [])):
-                raise ValueError(f'Incorrect selection after closing Edit video: {picked:#x}, {new_preview}')
+                raise ValueError(f'Incorrect selection after closing Edit video: {picked:#x}, {new_preview}, {visits}')
             playback_route.setdefault('save_return', []).append(dict(selected=picked, refresh=new_preview,
-                                                                     delayed_write=delayed_write))
+                                                                     delayed_write=delayed_write, pages=visits))
         if job['status'] or job['record'][1:]!=(cover.key,MOVIE.key) or armed()!=start_mode:
             raise ValueError(f'Cover save failed to restore red-button shooting: {job}, {armed()}')
         if activate is None or delayed_write:

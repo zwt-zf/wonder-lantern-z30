@@ -64,7 +64,7 @@ def verify_return_guards(guest, state, action, movie, cover):
     return list(cases)
 
 
-def confirm_cover(guest, movie, action, current_page, finish_file):
+def confirm_cover(guest, movie, action, current_page, finish_file, indexed_files, describe_cover):
     paused = FULL_SCREEN + 22 * 44
     edit_video = FULL_SCREEN + 56 * 44
     def word(address):
@@ -86,16 +86,52 @@ def confirm_cover(guest, movie, action, current_page, finish_file):
             handle = guest.u.hook_add(UC_HOOK_CODE, callback, begin=address, end=address)
             hooks.callback(guest.u.hook_del, handle)
 
+        described, verdicts = [], []
         def query(cpu, *_):
             request = cpu.reg_read(UC_ARM_REG_R2)
-            if (cpu.reg_read(UC_ARM_REG_R0), cpu.reg_read(UC_ARM_REG_R1), word(request),
+            code = cpu.reg_read(UC_ARM_REG_R0)
+            reply = word(cpu.reg_read(UC_ARM_REG_SP))
+            length = cpu.reg_read(UC_ARM_REG_R1)
+            if (code, length) == (0x32, 0):
+                guest.ret(1)
+                return
+            if (code, length) == (0x1a, 8):
+                key = word(request)
+                if key in indexed_files:
+                    cpu.mem_write(reply, struct.pack('<3I', 0, key, 0))
+                guest.ret(int(key in indexed_files))
+                return
+            if (code, length) == (3, 1):
+                # Optional album-range hints are unavailable in this fixture.
+                guest.ret(0)
+                return
+            if (code, length) == (0x0f, 12):
+                key = word(request)
+                describe_cover(key)
+                described.append(key)
+                # A camera JPEG in the unmodified system emulator returned
+                # flags 0x001. A synthetic JPEG there returned 0x101.
+                cpu.mem_write(reply, struct.pack('<I6xH', key, 1))
+                guest.ret(1)
+                return
+            if (code, length, word(request),
                     word(request + 8), bytes(cpu.mem_read(request + 12, 2))) != (0x42, 0x30, movie, 2, bytes([18,19])):
                 raise ValueError('Paused player did not query edit options for its own movie')
-            reply = word(cpu.reg_read(UC_ARM_REG_SP))
             cpu.mem_write(reply, bytes(4) + bytes([0,1]) + bytes(0x90))
             guest.ret(1)
         hook(0x103665ba, query)
-        guest.seed(0x577)
+        def verdict(cpu, *_):
+            verdicts.append(cpu.reg_read(UC_ARM_REG_R0))
+        hook(0x1051cb4e, verdict)
+        for key in (0x577, 0x3d19):
+            if key not in guest.properties:
+                guest.seed(key)
+        # Full-screen playback, a mounted volume and an idle widget stack.
+        # Stock code looks up the chosen item, checks the returned metadata
+        # and requests the full-screen photo page.
+        for address in (0x10366774, 0x10462dd6, 0x104659da, 0x102f228c, 0x104610e6,
+                        0x1043f0be, 0x10529a48, 0x10462d06):
+            hook(address, lambda *_: guest.ret(0))
         # Display/timer services and the asynchronous stop/close of the decoder.
         # The stock exit routine owns the ordering and issues the final refresh.
         for address in (0x10450730, 0x10460350, 0x1045b654, 0x10463faa, 0x10451320,
@@ -135,3 +171,5 @@ def confirm_cover(guest, movie, action, current_page, finish_file):
         cpu.emu_start(boundary | 1, STOP, timeout=30000000, count=3000000)
         if cpu.reg_read(UC_ARM_REG_PC) != STOP or cpu.reg_read(UC_ARM_REG_SP) != STACK + 0xb0000:
             raise ValueError('Save current frame did not return to the GUI with its stack restored')
+        if verdicts != [1] * len(described):
+            raise ValueError('Full-screen page did not accept every requested photo')
