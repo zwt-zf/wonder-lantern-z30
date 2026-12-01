@@ -18,8 +18,8 @@ class Fixture(Context):
   self.f={k:int(v,16) for k,v in menu['functions'].items()}
   self.files=files;self.opened={};self.fd=3;self.alloc=RAM+0x10000;self.short_write=short_write;self.close_error=close_error
   self.calls=[]
-  self.file_hooks = [self.u.hook_add(UC_HOOK_CODE,self.service,begin=a,end=a)
-                     for a in (0x10211f4c,0x103382a2,0x10338414,0x102c8a6a,0x1033832e,0x102c89ee)]
+  self.file_hooks = []
+  self.attach_file_services()
   if properties is not None:
    def property_api(u,a,n,d):
     key=u.reg_read(UC_ARM_REG_R0)
@@ -28,6 +28,12 @@ class Fixture(Context):
     self.ret(value)
    for a in (0x10465984,0x10465990,0x101993de):self.u.hook_add(UC_HOOK_CODE,property_api,begin=a,end=a)
   self.state=self.call(self.f['ensure']) if initialize else 0
+ def attach_file_services(self):
+  for address in (0x10211f4c,0x103382a2,0x10338414,0x102c8a6a,0x1033832e,0x102c89ee):
+   self.file_hooks.append(self.u.hook_add(UC_HOOK_CODE,self.service,begin=address,end=address))
+ def detach_file_services(self):
+  for handle in self.file_hooks:self.u.hook_del(handle)
+  self.file_hooks.clear()
  def word(self,off):return int.from_bytes(self.u.mem_read(self.state+off,4),'little')
  def set(self,off,value):self.u.mem_write(self.state+off,struct.pack('<I',value))
  def ret(self,value):self.u.reg_write(UC_ARM_REG_R0,value);self.u.reg_write(UC_ARM_REG_PC,self.u.reg_read(UC_ARM_REG_LR))

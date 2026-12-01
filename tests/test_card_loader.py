@@ -25,17 +25,37 @@ SUCCESS = cl.SUCCESS
 class Camera:
     """Resident image in Unicorn; native calls answered in Python."""
 
-    def __init__(self, image, functions, files, pool_fail=False):
-        self.uc = uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
-        uc.mem_map(0x10000000, CAPACITY + 0x20000)
-        uc.mem_write(BASE, image[:-2])
-        uc.mem_map(0xCC400000, 0x700000)
-        uc.mem_write(0xCC400000 + 0x20000, image[:card.DRAM_END - BASE])
-        source, destination, length, _ = SCATTER
-        uc.mem_map(card.RAM_LO, card.RAM_HI - card.RAM_LO)       # main RAM, scatter data copied in
-        uc.mem_write(destination, image[source - BASE:source - BASE + length])
+    def __init__(self, image, functions, files, pool_fail=False, guest=None):
+        self.guest = guest
+        if guest is None:
+            self.uc = uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+            uc.mem_map(0x10000000, CAPACITY + 0x20000)
+            uc.mem_write(BASE, image[:-2])
+            uc.mem_map(0xCC400000, 0x700000)
+            uc.mem_write(0xCC400000 + 0x20000, image[:card.DRAM_END - BASE])
+            source, destination, length, _ = SCATTER
+            uc.mem_map(card.RAM_LO, card.RAM_HI - card.RAM_LO)
+            uc.mem_write(destination, image[source - BASE:source - BASE + length])
+        else:
+            import ctypes
+            import mmap
+            from unicorn import UC_PROT_ALL
+            # The guest executes from the same physical DRAM that the loader
+            # writes via its alias. Both views must outlive this test driver.
+            self.uc = uc = guest.u
+            size = card.DRAM_END - BASE
+            guest.dram = mmap.mmap(-1,size)
+            guest.dram[:] = uc.mem_read(BASE,size)
+            backing = ctypes.addressof(ctypes.c_char.from_buffer(guest.dram))
+            uc.mem_unmap(BASE,size)
+            for address in (BASE, BASE + card.DRAM_ALIAS):
+                uc.mem_map_ptr(address,size,UC_PROT_ALL,backing)
+                guest.mapped.update(range(address,address+size,4096))
         uc.mem_map(POOL, 0x400000)
         uc.mem_map(STACK - 0x10000, 0x10000)
+        if guest is not None:
+            guest.mapped.update(range(POOL,POOL+0x400000,4096))
+            guest.mapped.update(range(STACK-0x10000,STACK,4096))
         self.files, self.pool_fail = files, pool_fail
         self.open_files, self.next_fd = {}, 3
         self.allocations, self.freed, self.syncs, self.log = [], [], [], b''
@@ -46,8 +66,7 @@ class Camera:
             cl.FD_WRITE: self.fd_write, cl.POOL_ALLOC: self.alloc, cl.POOL_FREE: self.free,
             functions['sync']: self.sync, cl.ACCEL_READ: lambda: self.accel,
         }
-        for address in self.services:
-            uc.hook_add(UC_HOOK_CODE, self._service, begin=address, end=address)
+        self.hooks = [uc.hook_add(UC_HOOK_CODE,self._service,begin=a,end=a) for a in self.services]
         self.stub = functions['stub']
 
     def r(self, reg):
@@ -122,8 +141,16 @@ class Camera:
         return 0
 
     def sync(self):
-        self.syncs.append((self.r(UC_ARM_REG_R0), self.r(UC_ARM_REG_R1)))
+        address,size = self.r(UC_ARM_REG_R0), self.r(UC_ARM_REG_R1)
+        self.syncs.append((address,size))
+        if self.guest is not None:
+            self.uc.ctl_remove_cache(address,address+size)
         return 1
+
+    def detach(self):
+        for handle in self.hooks:
+            self.uc.hook_del(handle)
+        self.hooks.clear()
 
     def tick(self):
         self.uc.reg_write(UC_ARM_REG_SP, STACK)
@@ -134,11 +161,14 @@ class Camera:
             if address in stops:
                 result['success'] = stops[address]
                 uc.emu_stop()
-        hook = self.uc.hook_add(UC_HOOK_CODE, stop)
+        hooks = [self.uc.hook_add(UC_HOOK_CODE,stop,begin=a,end=a) for a in stops]
         # The loading tick checks the CRC and relocates the whole tail; full carries 152 KiB of
         # film grain tables since 2026-11-25, past the earlier 20M-instruction budget.
-        self.uc.emu_start(card_loader_site(self) | 1, 0, count=60_000_000)
-        self.uc.hook_del(hook)
+        try:
+            self.uc.emu_start(card_loader_site(self) | 1, 0, count=60_000_000)
+        finally:
+            for handle in hooks:
+                self.uc.hook_del(handle)
         return result.get('success')
 
     def cell(self):
