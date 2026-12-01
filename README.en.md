@@ -15,7 +15,7 @@ Wonder Lantern Z30 is the WonderLantern organization's firmware extension projec
 > - keep the unmodified `Z_30_0120.bin`;
 > - know how to update again from **Setup menu → Firmware version**.
 >
-> As long as the update page opens, you can return to stock firmware; every loader firmware the project hands out is checked for this first. If a card file misbehaves, remove the card or replace the file and restart; no reflash is needed. The packaging tool itself never connects to the camera or writes to an SD card.
+> Nikon lists C 1.00–1.11 as the supported starting versions for its C 1.20 update. The project checked the firmware version screen in an emulator. Restoring stock firmware on a camera that already displays C 1.20 with that same update package still needs hardware verification. If a problem occurs only when the feature card loads, turn the camera off, remove the card and restart to skip the card extensions. The loader stays installed in the camera. [Nikon Z30 firmware notes](https://downloadcenter.nikonimglib.com/en/download/fw/556.html)
 
 ## How it works
 

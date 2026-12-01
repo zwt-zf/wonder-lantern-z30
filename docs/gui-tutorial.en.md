@@ -8,7 +8,7 @@ A step-by-step walk through the packaging program `WonderLanternZ30`: building t
 > Paths such as `D:\WonderLanternZ30\…` in the screenshots are examples; the program shows the folder it actually runs from. The interface follows the system language (Chinese or English); the screenshots use English and the dark theme. They are rendered from the program's real page by `tools/make_gui_screenshots.py`.
 
 > [!WARNING]
-> Modifying firmware carries risk. Keep an unmodified `Z_30_0120.bin`, and make sure you know how to update through **Setup menu → Firmware version**: as long as that page opens, you can flash the stock firmware back.
+> Modifying firmware carries risk. Keep an unmodified `Z_30_0120.bin`. If the camera already displays C 1.20, read the recovery notes below before deciding whether to install the loader.
 
 ## Overview
 
@@ -195,7 +195,7 @@ A card file made for another loader is refused by the loader on the camera: the 
 ## Back to stock
 
 - **For now:** delete `Z30\WL.PATCH` from the card (or use a card without it) and restart. No reflash.
-- **Completely:** copy the stock `Z_30_0120.bin` to the card root and flash it through **Setup menu → Firmware version**.
+- **Removing the installed loader** requires rewriting the camera firmware. Nikon lists C 1.00–1.11 as the supported starting versions for its C 1.20 package. This project has yet to verify same-version recovery on a camera displaying C 1.20. [Nikon Z30 firmware notes](https://downloadcenter.nikonimglib.com/en/download/fw/556.html)
 
 ## Common problems
 
