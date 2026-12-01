@@ -115,7 +115,10 @@ def add_camera_movie_preview(path):
         return image.size, jpeg[:2] + jpeg[4 + int.from_bytes(jpeg[4:6], 'big'):]
 
     tags = bytearray()
-    for tag, value in enumerate((b'NIKON CORPORATION\0', b'NIKON Z 30\0', b'Ver.01.20\0'), 1):
+    # The player checks the model-qualified software string when opening
+    # a movie. The factory recorder reserves 32 bytes for this ASCII tag.
+    software = b'NIKON Z 30 Ver.01.20'.ljust(32, b'\0')
+    for tag, value in enumerate((b'NIKON CORPORATION\0', b'NIKON Z 30\0', software), 1):
         tags.extend(struct.pack('>IHH', tag, 2, len(value)) + value)
     def add_field(tag, kind, count, encoding, *values):
         tags.extend(struct.pack('>IHH' + encoding, tag, kind, count, *values))

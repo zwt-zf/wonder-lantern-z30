@@ -728,9 +728,9 @@ def inspect_playback_scanout(session, device_log, start_offset):
                 size=[w, h], layout=layout.decode(), rows=bands)
 
 
-def compare_playback_screen(screen, reference):
-    """Compare the visible photo, excluding the filename and counter overlays."""
-    from PIL import Image, ImageChops, ImageStat
+def compare_playback_screen(screen, reference, *, movie_preview=False):
+    """Compare unobstructed LCD pixels to the independently decoded image."""
+    from PIL import Image, ImageChops, ImageDraw, ImageStat
 
     with Image.open(screen) as lcd, Image.open(reference) as photo:
         width, height = lcd.size
@@ -744,11 +744,21 @@ def compare_playback_screen(screen, reference):
         expected = expected.crop((0, first-top, size[0], last-top))
         visible = lcd.convert('RGB').crop((left, first, left+size[0], last))
         difference = ImageChops.difference(visible, expected)
-        mean = ImageStat.Stat(difference).mean
+        mask = None
+        if movie_preview:
+            if lcd.size != (720, 480):
+                raise ValueError('Unknown layout for the stock movie playback controls')
+            # Full-screen C1.20 overlays a central play button and an OK hint.
+            mask = Image.new('L', difference.size, 255)
+            draw = ImageDraw.Draw(mask)
+            for x0, y0, x1, y1 in ((288, 168, 432, 312), (291, 366, 428, 418)):
+                draw.rectangle((x0 - left, y0 - first, x1 - left, y1 - first), fill=0)
+        stats = ImageStat.Stat(difference, mask)
+        mean = stats.mean
         if max(mean) > 4:
             raise ValueError(f'LCD picture differs from the selected cover: mean RGB errors {mean}')
         return dict(reference_sha256=hashlib.sha256(reference.read_bytes()).hexdigest(),
-                    compared_pixels=visible.width*visible.height, mean_rgb_error=mean)
+                    compared_pixels=stats.count[0], mean_rgb_error=mean)
 
 
 def check_playback_navigation(session, initial_id, initial_reference, next_path, next_reference):
@@ -1178,6 +1188,8 @@ def main(argv=None):
                    help='Also press OK on Retouch and require its submenu for the same photo')
     p.add_argument('--editor-movie-screen-reference',type=Path,
                    help='Compare the linked movie preview on the LCD to its independently decoded first frame')
+    p.add_argument('--start-editor-movie', action='store_true',
+                   help='Press OK on the verified linked preview and require the stock playback page')
     p.add_argument('--inspect-player-movie',help='Observe the indexed movie in stock playback, or open it through the Live row with --photo-editor and a modeled capture association')
     p.add_argument('--playback-from-liveview', action='store_true',
                    help='Start the stock playback test from the emulator shooting UI fixture instead of My Menu')
@@ -1237,6 +1249,8 @@ def main(argv=None):
     if a.editor_movie_screen_reference and not (editor_from_preview and a.editor_from_card
                                                and a.editor_movie_screen_reference.is_file()):
         p.error('--editor-movie-screen-reference needs a local reference and the on-card editor from photo preview')
+    if a.start_editor_movie and not a.editor_movie_screen_reference:
+        p.error('--start-editor-movie needs --editor-movie-screen-reference')
     if a.check_playback_i_menu and (not a.playback_screen_reference or a.playback_key_probe
                                     or (a.inspect_player_movie and not editor_from_preview)):
         p.error('--check-playback-i-menu requires a standalone stock photo screen comparison')
@@ -1567,8 +1581,20 @@ def main(argv=None):
                     if active()!=0xc183f494 or selected!=int(edit_result['expected_movie'],16):
                         raise ValueError('The full-screen player lost the linked movie before scanout')
                     s.frame('linked-movie-preview')
-                    comparison=compare_playback_screen(s.out/'linked-movie-preview.png',a.editor_movie_screen_reference)
+                    comparison=compare_playback_screen(s.out/'linked-movie-preview.png',a.editor_movie_screen_reference,
+                                                       movie_preview=True)
                     (s.out/'linked-movie-preview.json').write_text(json.dumps(comparison,indent=2),encoding='utf-8')
+                    if a.start_editor_movie:
+                        s.input(0x103ce96e, [0x25b])
+                        s.run_for(0.35)
+                        page = active()
+                        movie_id = int(s.input(0x10465984, [0x3d10])['registers']['r0'], 16)
+                        s.frame('linked-movie-playback')
+                        playback = dict(page=hex(page), selected=hex(movie_id), expected=hex(selected))
+                        (s.out / 'linked-movie-playback.json').write_text(
+                            json.dumps(playback, indent=2), encoding='utf-8')
+                        if page != 0xc183f830 or movie_id != selected:
+                            raise ValueError('The stock playback page did not open for the linked movie')
             if a.editor_exit_inputs:
                 if not report['features']['live_capture_trial'].get('cover_cancel_inputs'):
                     raise ValueError('This image does not implement cancellation via the body controls')
