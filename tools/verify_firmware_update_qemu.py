@@ -751,6 +751,31 @@ def compare_playback_screen(screen, reference):
                     compared_pixels=visible.width*visible.height, mean_rgb_error=mean)
 
 
+def check_playback_navigation(session, initial_id, initial_reference, next_path, next_reference):
+    """Use the full-screen player's direction keys without reassigning the selected file."""
+    neighbor = read_playback_file(session, next_path)
+    if (not neighbor['dcf_path_matches'] or int(neighbor['open_result'], 16) >= 0x80000000
+            or int(neighbor['read_result'], 16) or int(neighbor['close_result'], 16)):
+        raise ValueError('The adjacent photo could not be resolved and opened by stock playback')
+    next_id = int(neighbor['photo_id'], 16)
+    if next_id == initial_id:
+        raise ValueError('The navigation test requires two distinct photo IDs')
+    steps = []
+    for name, event, photo, reference in [('next', 0x256, next_id, next_reference),
+                                          ('previous', 0x255, initial_id, initial_reference)]:
+        session.input(0x103ce96e, [event])
+        session.run_for(1.3)
+        page = int(session.input(0x1046109a, [])['registers']['r0'], 16)
+        picked = int(session.input(0x10465984, [0x3d10])['registers']['r0'], 16)
+        frame = 'playback-' + name
+        session.frame(frame)
+        if page != 0xc183f494 or picked != photo:
+            raise ValueError(f'Playback {name} expected photo {photo:#x}, got {picked:#x} on page {page:#x}')
+        screen = compare_playback_screen(session.out / (frame + '.png'), reference)
+        steps.append(dict(event=hex(event), selected=hex(picked), screen=screen))
+    (session.out/'playback-navigation.json').write_text(json.dumps(steps, indent=2), encoding='utf-8')
+
+
 def inspect_stock_photo(session, photo_id,asset='photo', jpeg_reference=None, inspect_planes=False,
                         screen_reference=None):
     """Request the indexed item from stock Retouch and record what the player accepted."""
@@ -1094,6 +1119,8 @@ def main(argv=None):
     p.add_argument('--inspect-jpeg-planes', action='store_true',
                    help='Also compare the guest Y/Cb/Cr output at the decoder completion interrupt')
     p.add_argument('--playback-screen-reference', type=Path, help='Compare the visible stock LCD photo with this JPEG')
+    p.add_argument('--playback-neighbor', nargs=2, metavar=('CARD_PATH', 'LOCAL_JPEG'),
+                   help='Check the next indexed photo and return to the first with stock playback keys')
     p.add_argument('--inspect-player-movie',help='Observe the indexed movie in stock playback, or open it through the Live row with --photo-editor and a modeled capture association')
     p.add_argument('--playback-from-liveview', action='store_true',
                    help='Start the stock playback test from the emulator shooting UI fixture instead of My Menu')
@@ -1146,6 +1173,9 @@ def main(argv=None):
     if a.playback_screen_reference and (not a.inspect_stock_photo or a.inspect_jpeg_input
                                         or not a.playback_screen_reference.is_file()):
         p.error('--playback-screen-reference requires an uninterrupted stock photo inspection and a local JPEG')
+    if a.playback_neighbor and (not a.playback_screen_reference or a.playback_key_probe or
+                                not Path(a.playback_neighbor[1]).is_file()):
+        p.error('--playback-neighbor requires a standalone screen comparison and a second local JPEG')
     if a.inspect_stock_photo and (not a.index_playback_card or not a.playback_file
                                   or a.image or a.stock_video_start or (a.photo_record_probe and not a.playback_key_probe)):
         p.error('--inspect-stock-photo requires a standalone indexed stock JPEG or a stock playback key test')
@@ -1290,6 +1320,9 @@ def main(argv=None):
             photo = verify_card_file()
             inspect_stock_photo(s, int(photo['photo_id'], 16), jpeg_reference=a.inspect_jpeg_input,
                                 inspect_planes=a.inspect_jpeg_planes, screen_reference=a.playback_screen_reference)
+            if a.playback_neighbor:
+                check_playback_navigation(s, int(photo['photo_id'], 16), a.playback_screen_reference,
+                                          a.playback_neighbor[0], Path(a.playback_neighbor[1]))
             return
         if a.stock_video_start and a.playback_file:
             verify_card_file()
