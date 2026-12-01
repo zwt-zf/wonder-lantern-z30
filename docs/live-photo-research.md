@@ -22,6 +22,8 @@
 
 用相同的主图再次对照。在 JPEG 开头加入小端 Exif，但不附缩略图，原厂仍给出 `0x101`。在同一组 Exif 字段中接入 IFD1 和所选画面的 160×90 JPEG 缩略图后，显示标志变为 `0x001`，原厂显示检查返回 1。模拟相机现在按这个布局生成快门照片和重新选择的封面。重选第 32 帧的文件共 44,928 字节，SHA-256 为 `e93ae1a2e6c8ac1a0ee0ea0fb9db5f4a6b589cc3dcb40df99c7883fa7b000b82`。这份文件已由原厂整机模拟器从卡上读回并通过显示检查。随后在真正绘制照片时，模拟器访问尚未建模的媒体硬件寄存器 `0x24072400` 并停止。整机屏幕上显示最终画面仍待验证。
 
+在同一模拟卡上选中 Z30 实拍的 5568×3712 JPEG，原厂显示检查同样返回 1，也停在同一硬件访问。三个导出选项各自的组件测试保存的第 32 帧与整机接受的文件逐字节相同。可在本机对照 `build/research/v34-stock-photo-0014/stock-photo.json`、`build/research/v34-stock-genuine-display/stock-photo.json` 和 `build/research/cover-v34-both-11/capture.json`。
+
 运行 `tools/verify_live_sd_take.py` 时使用标签 `Live v34`。报告中的 `save_return` 记录所选文件、媒体查询和原厂请求的页面，`return_guards` 记录异常对照。卡包 SHA-256 为 `cd24fc5314f90d5a900cdda876130f19c0a93c7cce1bbe0753d549a66aff1f4b`。媒体服务、显示服务和任务调度由模拟环境提供。整机屏幕和手机相册仍待验收。
 
 ### 第 33 版 · 播放器保存所选画面
