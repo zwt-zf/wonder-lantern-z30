@@ -761,6 +761,22 @@ def compare_playback_screen(screen, reference, *, movie_preview=False):
                     compared_pixels=stats.count[0], mean_rgb_error=mean)
 
 
+def compare_cover_to_movie_frame(output, reference_movie, number):
+    """Check the selected still against a one-based frame in presentation order."""
+    import av
+
+    with av.open(str(reference_movie)) as movie:
+        for index, frame in enumerate(movie.decode(video=0), 1):
+            if index == number:
+                reference = output / 'cover-frame-reference.png'
+                frame.to_image().save(reference)
+                comparison = compare_playback_screen(output / 'stock-photo-result.png', reference)
+                comparison.update(frame=number, pts=frame.pts, time_base=str(frame.time_base))
+                (output / 'cover-frame.json').write_text(json.dumps(comparison, indent=2), encoding='utf-8')
+                return
+    raise ValueError(f'The reference movie has no frame {number}')
+
+
 def check_playback_navigation(session, initial_id, initial_reference, next_path, next_reference):
     """Use the full-screen player's direction keys without reassigning the selected file."""
     neighbor = read_playback_file(session, next_path)
@@ -1182,6 +1198,7 @@ def main(argv=None):
     p.add_argument('--inspect-jpeg-planes', action='store_true',
                    help='Also compare the guest Y/Cb/Cr output at the decoder completion interrupt')
     p.add_argument('--playback-screen-reference', type=Path, help='Compare the visible stock LCD photo with this JPEG')
+    p.add_argument('--playback-cover-frame', type=int, help='Check the LCD cover against this one-based frame of --avc-input-reference')
     p.add_argument('--playback-neighbor', nargs=2, metavar=('CARD_PATH', 'LOCAL_JPEG'),
                    help='Check the next indexed photo and return to the first with stock playback keys')
     p.add_argument('--check-playback-i-menu', action='store_true',
@@ -1250,6 +1267,9 @@ def main(argv=None):
                                 not Path(a.playback_neighbor[1]).is_file()):
         p.error('--playback-neighbor requires a standalone screen comparison and a second local JPEG')
     editor_from_preview = a.photo_editor and a.open_playback_retouch
+    if a.playback_cover_frame is not None and not (a.playback_cover_frame > 0 and editor_from_preview
+                                                  and a.avc_input_reference and a.playback_screen_reference):
+        p.error('--playback-cover-frame needs a positive frame number and both photo and movie references in the editor test')
     if a.avc_input_reference and not (a.avc_input_reference.is_file() and (
             (a.inspect_player_movie and not a.photo_editor)
             or (editor_from_preview and a.editor_movie_screen_reference and not a.start_editor_movie))):
@@ -1430,6 +1450,8 @@ def main(argv=None):
             photo = verify_card_file()
             inspect_stock_photo(s, int(photo['photo_id'], 16), jpeg_reference=a.inspect_jpeg_input,
                                 inspect_planes=a.inspect_jpeg_planes, screen_reference=a.playback_screen_reference)
+            if a.playback_cover_frame is not None:
+                compare_cover_to_movie_frame(s.out, a.avc_input_reference, a.playback_cover_frame)
             if a.playback_neighbor:
                 check_playback_navigation(s, int(photo['photo_id'], 16), a.playback_screen_reference,
                                           a.playback_neighbor[0], Path(a.playback_neighbor[1]))
