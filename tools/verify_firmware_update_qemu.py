@@ -776,6 +776,37 @@ def check_playback_navigation(session, initial_id, initial_reference, next_path,
     (session.out/'playback-navigation.json').write_text(json.dumps(steps, indent=2), encoding='utf-8')
 
 
+def check_playback_i_menu(session, expected_photo):
+    """Open the stock full-screen photo's i menu with the normal player event."""
+    session.input(0x103ce96e, [0x251])
+    session.run_for(2)
+    page = int(session.input(0x1046109a, [])['registers']['r0'], 16)
+    photo = int(session.input(0x10465984, [0x3d10])['registers']['r0'], 16)
+    session.frame('playback-i-menu')
+    result = dict(page=hex(page), selected=hex(photo), expected=hex(expected_photo))
+    if page != 0xc183fc24 or photo != expected_photo:
+        raise ValueError(f'The playback i menu did not open for the selected photo: {result}')
+    def word(address):
+        return int.from_bytes(session.remote.memory(address, 4), 'little')
+    header = word(page + 40)
+    rows = word(header + 12)
+    count = word(header + 20) & 0xffff
+    for _ in range(count):
+        cursor, top = struct.unpack('<HH', session.remote.memory(page + 22, 4))
+        row = top + cursor
+        if row >= count:
+            raise ValueError('The i menu cursor is outside its row table')
+        if word(rows + row * 28 + 24) == 0x2513:
+            result['retouch_focused_row'] = row
+            session.frame('playback-retouch-focus')
+            break
+        session.input(0x103ce96e, [0x254])
+        session.run_for(1)
+    else:
+        raise ValueError('Could not focus Retouch with the stock i menu direction key')
+    (session.out / 'playback-i-menu.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+
+
 def inspect_stock_photo(session, photo_id,asset='photo', jpeg_reference=None, inspect_planes=False,
                         screen_reference=None):
     """Request the indexed item from stock Retouch and record what the player accepted."""
@@ -1121,6 +1152,8 @@ def main(argv=None):
     p.add_argument('--playback-screen-reference', type=Path, help='Compare the visible stock LCD photo with this JPEG')
     p.add_argument('--playback-neighbor', nargs=2, metavar=('CARD_PATH', 'LOCAL_JPEG'),
                    help='Check the next indexed photo and return to the first with stock playback keys')
+    p.add_argument('--check-playback-i-menu', action='store_true',
+                   help="Index with the stock card worker and open the displayed photo's i menu")
     p.add_argument('--inspect-player-movie',help='Observe the indexed movie in stock playback, or open it through the Live row with --photo-editor and a modeled capture association')
     p.add_argument('--playback-from-liveview', action='store_true',
                    help='Start the stock playback test from the emulator shooting UI fixture instead of My Menu')
@@ -1176,6 +1209,9 @@ def main(argv=None):
     if a.playback_neighbor and (not a.playback_screen_reference or a.playback_key_probe or
                                 not Path(a.playback_neighbor[1]).is_file()):
         p.error('--playback-neighbor requires a standalone screen comparison and a second local JPEG')
+    if a.check_playback_i_menu and (not a.playback_screen_reference or a.playback_key_probe
+                                    or a.inspect_player_movie):
+        p.error('--check-playback-i-menu requires a standalone stock photo screen comparison')
     if a.inspect_stock_photo and (not a.index_playback_card or not a.playback_file
                                   or a.image or a.stock_video_start or (a.photo_record_probe and not a.playback_key_probe)):
         p.error('--inspect-stock-photo requires a standalone indexed stock JPEG or a stock playback key test')
@@ -1272,9 +1308,16 @@ def main(argv=None):
             if a.index_playback_card:
                 # C 1.20 volume zero, refresh the catalog and inspect DCIM.
                 # The stock service receives no filenames or prebuilt index.
-                insert = s.input(0x103615cc, [('scratch', 0)], payload=struct.pack('<4I',0,1,1,0),
-                                 seconds=90)
-                volume['album_notification_result'] = insert['registers']['r0']
+                if a.check_playback_i_menu:
+                    # The card worker owns the volume lock. Calling its indexing
+                    # routine directly leaves the upload-list query in the i menu waiting.
+                    s.input(0x1026f476, [1])
+                    s.run_for(3)
+                    volume['album_notification_route'] = 'stock-card-worker'
+                else:
+                    insert = s.input(0x103615cc, [('scratch', 0)], payload=struct.pack('<4I',0,1,1,0),
+                                     seconds=90)
+                    volume['album_notification_result'] = insert['registers']['r0']
             (s.out/'card-volume.json').write_text(json.dumps(volume,indent=2),encoding='utf-8')
         if a.observe_card_loader:
             observe_card_loader(s, loader, image, size, report['resident_id'], volume)
@@ -1285,9 +1328,11 @@ def main(argv=None):
             if a.playback_reference and (not file_result.get('matches_reference') or
                                          int(file_result['close_result'],16) != 0):
                 raise RuntimeError('Stock filesystem could not read and close the expected JPEG')
-            if a.index_playback_card and (int(volume['album_notification_result'],16) != 0x04370080 or
-                                          not file_result['dcf_path_matches']):
-                raise RuntimeError('Stock album could not index and resolve the expected JPEG')
+            if a.index_playback_card:
+                notification = volume.get('album_notification_result')
+                if ((notification is not None and int(notification, 16) != 0x04370080)
+                        or not file_result['dcf_path_matches']):
+                    raise RuntimeError('Stock album could not index and resolve the expected JPEG')
             return file_result
         if a.inspect_player_movie and not a.photo_editor:
             verify_card_file()
@@ -1323,6 +1368,8 @@ def main(argv=None):
             if a.playback_neighbor:
                 check_playback_navigation(s, int(photo['photo_id'], 16), a.playback_screen_reference,
                                           a.playback_neighbor[0], Path(a.playback_neighbor[1]))
+            if a.check_playback_i_menu:
+                check_playback_i_menu(s, int(photo['photo_id'], 16))
             return
         if a.stock_video_start and a.playback_file:
             verify_card_file()
