@@ -1053,11 +1053,19 @@ def verify_editor_retry(s, report, photo_id, movie_path, *, from_card=False,writ
                 player_event(remote,regs)
             hits.append(dict(pc=regs['r15'],r0=regs['r0'],r1=regs['r1']))
             return {}
+        device_log=s.out/'devices.log'
+        start_offset=device_log.stat().st_size
         try:
             s.input(0x103ce96e,[0x256],observe=points,capture=observe)
             s.input(0x1046109a,[],observe=points,capture=observe)
         finally:
             evidence['events']=hits
+            evidence['movie_display_allowed']=display_verdict(evidence['player_stages'],movie_id)
+            with device_log.open('rb') as log:
+                log.seek(start_offset)
+                stop=next((line for line in log if b'Z30_LAB_UNMODELED' in line),None)
+            if stop:
+                evidence['emulator_stop']=stop.decode('ascii',errors='replace').strip()
             dest.write_text(json.dumps(evidence,indent=2))
         if not all(any(int(hit['pc'],16)==point for hit in hits) for point in (action,read_link)):
             raise RuntimeError('The Retouch row did not request its on-card link')

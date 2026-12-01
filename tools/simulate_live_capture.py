@@ -20,6 +20,7 @@ from native_live_export import export_huawei
 from native_live_playback import CardItem, PlaybackCard
 from native_runtime import Context, read_live_image
 from z30_extensions import live_preferences
+from z30_extensions.live_photo_layout import box, children
 from z30_extensions.platform.z30_120 import StockImage
 
 FPS = 30
@@ -93,6 +94,43 @@ def read_live_build(path, stock):
     return image, report
 
 
+def add_camera_movie_preview(path):
+    """Add the Z30 playback metadata to a movie closed by the virtual sensor."""
+    with av.open(str(path)) as movie:
+        frame = next(movie.decode(video=0)).to_image()
+
+    def preview(size):
+        image = frame.copy()
+        image.thumbnail(size, Image.Resampling.LANCZOS)
+        stream = io.BytesIO()
+        image.save(stream, format='JPEG', quality=92, subsampling='4:2:2')
+        jpeg = stream.getvalue()
+        # The Nikon preview starts with JPEG coding tables after SOI.
+        if jpeg[2:4] != b'\xff\xe0':
+            raise ValueError('Expected a JFIF header on the simulated preview')
+        return jpeg[:2] + jpeg[4 + int.from_bytes(jpeg[4:6], 'big'):]
+
+    tags = bytearray()
+    for tag, value in enumerate((b'NIKON CORPORATION\0', b'NIKON Z 30\0', b'Ver.01.20\0'), 1):
+        tags.extend(struct.pack('>IHH', tag, 2, len(value)) + value)
+    large = preview((640, 360))
+    directory = (box(b'NCHD', b'Nikon\0\x02\0\0\0') + box(b'NCTG', tags)
+                 + box(b'NCTH', preview((160, 90))) + box(b'NCVW', large)
+                 + box(b'NCM1', large) + box(b'NCM2', b'') + box(b'NCDB', b''))
+    atoms = list(children(path.read_bytes()))
+    if [kind for kind, _ in atoms] != [b'ftyp', b'free', b'mdat', b'moov']:
+        raise ValueError('Expected the virtual recorder to write the movie header after its samples')
+    (kind, old_type), (_, free), (_, media), (_, header) = atoms
+    file_type = box(kind, b'mp42\0\0\0\x01mp42avc1niko')
+    free_size = len(old_type) + 8 + len(free) - len(file_type)
+    if free_size < 0:
+        raise ValueError('Insufficient space for the simulated movie file type')
+    # Preserve the position of mdat and every sample offset in both tracks.
+    header = b''.join(box(k, v) for k, v in children(header) if k != b'udta')
+    header += box(b'udta', box(b'NCDT', directory))
+    path.write_bytes(file_type + box(b'free', bytes(free_size)) + box(b'mdat', media) + box(b'moov', header))
+
+
 class VirtualCamera:
     """Only this modeled media service fabricates sensor, shutter and audio data."""
     def __init__(self, directory, press_ms=500, fps=FPS, frame_size=FRAME_SIZES['360p']):
@@ -142,6 +180,7 @@ class VirtualCamera:
                 self.container.mux(packet)
             self.container.close()
             self.container = None
+            add_camera_movie_preview(self.movie)
             self.events.append(dict(event='stop', time_ms=self.elapsed_ms))
         else:
             raise ValueError(f'Unexpected recording request {request}')
