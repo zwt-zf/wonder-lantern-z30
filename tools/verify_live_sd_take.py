@@ -174,6 +174,34 @@ def simulate(args):
         return handler,flags
 
     stock_controls = Context(stock,stock)
+    preemptions = []
+    if args.check_queued_playback or report['features']['live_capture_trial']['version'] >= 33:
+        from z30_extensions.features.live_red_button import PLAY
+        # Bound an unexpected start so an older card can reproduce the fault
+        # without waiting on the modeled recorder. Even a mode request is a failure.
+        start_allowed = False
+        for reason,address,value in [('playback key',None,None),('playback screen',VIEW_KIND,b'\x03'),
+                                     ('leaving live view',UI_SERVICE_PHASE,b'\x00'),
+                                     *((f'overlay {i}',a,struct.pack('<I',1)) for i,a in enumerate(OVERLAY_BUSY))]:
+            handler,flags = request_capture()
+            if address is None:
+                for now,prior in ((PLAY,0),(PLAY,PLAY),(0,PLAY)):
+                    if scan_body_key(g,0,0,now,prior)!=scan_body_key(stock_controls,0,0,now,prior):
+                        raise ValueError('A queued Live request altered a stock playback key event')
+            else:
+                prior = bytes(u.mem_read(address,len(value)))
+                u.mem_write(address,value)
+            g.call(handler,(flags,))
+            if (modes or commands or posts or word(recorder_slot) or media.events or word(state+w.ACTIVE)
+                    or word(state+w.READY)!=1 or word(state+live.TAKE)):
+                raise ValueError(f'Queued Live request survived {reason}: modes={modes}, recorder={commands}')
+            if address is not None:
+                u.mem_write(address,prior)
+            preemptions.append(reason)
+        for now,prior in ((PLAY|live.REC,0),(PLAY,PLAY|live.REC),(PLAY|live.REC,PLAY),(0,PLAY|live.REC)):
+            if scan_body_key(g,0,0,now,prior)!=scan_body_key(stock_controls,0,0,now,prior) or posts:
+                raise ValueError('Pressing red with playback held intercepted an original button')
+        start_allowed = True
     if args.timing != 'normal':
         start_allowed = False
         handler,flags = request_capture()
@@ -215,6 +243,10 @@ def simulate(args):
             active_media.advance(u.reg_read(UC_ARM_REG_R0))
             pc = u.reg_read(UC_ARM_REG_LR)
             saved = u.context_save()
+            if preemptions and active_media.events and active_media.events[-1]['event']=='start' and not pending_scan:
+                # Once recording actually started, a stock K gesture cannot
+                # withdraw its worker or discard the pending take.
+                compare_playback_key(g,stock_controls,state)
             if pending_scan:
                 contact_polls += 1
             if pending_scan and (timing!='shutter-deadline' or contact_polls==25):
@@ -255,7 +287,8 @@ def simulate(args):
             raise ValueError(f'Unavailable Live worker intercepted the next stock gesture: {edges}')
         return dict(package_sha256=hashlib.sha256(blob).hexdigest(),timing=args.timing,
                     stop_polls=stop_polls,recorder_commands=commands,mode_transitions=modes,
-                    stock_red_edges=edges,playback_button=controls,registered_take=False,resident_loads=boots)
+                    stock_red_edges=edges,playback_button=controls,registered_take=False,resident_loads=boots,
+                    queued_cancellations=preemptions)
     if pc != STOP or modes != [1,0] or commands != [4,5] or word(state+w.ACTIVE) or word(state+w.READY)!=1:
         raise ValueError(f'Capture failed to return to photo mode ({pc:#x}, {modes}, {media.events})')
     generation,photo,movie = struct.unpack('<3I',u.mem_read(state+live.SHUTTER_FRAME,12))
@@ -376,7 +409,7 @@ def simulate(args):
                 registered_task=hex(handler),mode_transitions=modes,elapsed_ms=media.elapsed_ms,
                 cover_frame=index,decoded=streams,files=names,second_take=second,playback_button=controls,
                 cover_edit=selection,restart=reopened,resident_loads=boots,
-                settings_choices=g.settings.choices,restart_choices=cold.settings.choices)
+                settings_choices=g.settings.choices,restart_choices=cold.settings.choices,queued_cancellations=preemptions)
 
 
 if __name__ == '__main__':
@@ -384,6 +417,8 @@ if __name__ == '__main__':
     for name in ('sd-checkout','stock','patch','output'):
         parser.add_argument('--'+name,type=Path,required=True)
     parser.add_argument('--build-tag',required=True)
+    parser.add_argument('--check-queued-playback',action='store_true',
+                        help='Also require older cards to yield a queued capture to playback')
     parser.add_argument('--format',choices=('android','iphone','both'),default='both')
     parser.add_argument('--timing',choices=('normal','shutter-deadline','stop-deadline','stop-timeout'),
                         default='normal',help='Exercise recorder or shutter timing and retry a rejected start')
