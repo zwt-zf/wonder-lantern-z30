@@ -111,16 +111,21 @@ class LiveCardTests(unittest.TestCase):
         from z30_extensions.features.card.ready_banner import VIEW_KIND, UI_SERVICE_PHASE, OVERLAY_BUSY
         sync_site = 0x101e3490
         selector = 0x10351876
+        remote = 0x10348b18
         for page in {address & ~4095 for address in
-                     (live.SITE,sync_site,live.CONSTRUCTOR,VIEW_KIND,UI_SERVICE_PHASE,*OVERLAY_BUSY,selector)}:
+                     (live.SITE,sync_site,live.CONSTRUCTOR,VIEW_KIND,UI_SERVICE_PHASE,*OVERLAY_BUSY,
+                      selector,remote,live.worker.SLOT)}:
             cpu.mem_map(page,4096)
             if card.BASE <= page < card.DRAM_END:
                 cpu.mem_write(page,memory.read(page+card.DRAM_ALIAS,4096))
-        video_mode = 0
-        def read_selector(emu, address, size, data):
-            emu.reg_write(UC_ARM_REG_R0,video_mode)
+        inputs = {selector: 0, remote: 0, live.worker.SLOT: 0}
+        def read_input(emu, address, size, data):
+            if address == live.worker.SLOT:
+                self.assertEqual(emu.reg_read(UC_ARM_REG_R0), 0x45)
+            emu.reg_write(UC_ARM_REG_R0,inputs[address])
             emu.reg_write(UC_ARM_REG_PC,emu.reg_read(UC_ARM_REG_LR))
-        cpu.hook_add(UC_HOOK_CODE,read_selector,begin=selector,end=selector)
+        for address in inputs:
+            cpu.hook_add(UC_HOOK_CODE,read_input,begin=address,end=address)
         current, previous, dest = state+0x10000,state+0x10100,state+0x10200
         def scan(now, prior, sync=False):
             cpu.mem_write(current,struct.pack('<3I',0,now,0))
@@ -147,9 +152,12 @@ class LiveCardTests(unittest.TestCase):
         gesture(False)
         put(live.worker.ARM,2)
         gesture(True)
-        video_mode = 1
-        gesture(False)
-        video_mode = 0
+        for input_address, value in ((selector, 1), (remote, 1), (live.worker.SLOT, 0x10060001)):
+            with self.subTest(input_address=hex(input_address)):
+                inputs[input_address] = value
+                gesture(False)
+                inputs[input_address] = 0
+                gesture(True)
         cpu.mem_write(OVERLAY_BUSY[0],struct.pack('<I',1))
         gesture(False)
         cpu.mem_write(OVERLAY_BUSY[0],bytes(4))
@@ -159,9 +167,9 @@ class LiveCardTests(unittest.TestCase):
         put(live.worker.ACTIVE,0)
         cpu.mem_write(VIEW_KIND,bytes(1))
         self.assertEqual(scan(rec,0),(0,0,0,0,0))
-        video_mode = 1
+        inputs[selector] = 1
         self.assertEqual(scan(0,rec),(0,0,0,0,0))
         self.assertEqual(scan(rec,0),(rec,0,rec,rec,0))
-        video_mode = 0
+        inputs[selector] = 0
         self.assertEqual(scan(rec,rec),(rec,rec,0,0,0))
         self.assertEqual(scan(0,rec),(0,rec,rec,0,rec))

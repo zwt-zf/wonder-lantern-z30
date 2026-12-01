@@ -18,7 +18,8 @@ class Fixture(Context):
   self.f={k:int(v,16) for k,v in menu['functions'].items()}
   self.files=files;self.opened={};self.fd=3;self.alloc=RAM+0x10000;self.short_write=short_write;self.close_error=close_error
   self.calls=[]
-  for a in (0x10211f4c,0x103382a2,0x10338414,0x102c8a6a,0x1033832e,0x102c89ee):self.u.hook_add(UC_HOOK_CODE,self.service,begin=a,end=a)
+  self.file_hooks = [self.u.hook_add(UC_HOOK_CODE,self.service,begin=a,end=a)
+                     for a in (0x10211f4c,0x103382a2,0x10338414,0x102c8a6a,0x1033832e,0x102c89ee)]
   if properties is not None:
    def property_api(u,a,n,d):
     key=u.reg_read(UC_ARM_REG_R0)

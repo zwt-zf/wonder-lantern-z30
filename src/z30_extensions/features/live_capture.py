@@ -170,8 +170,11 @@ def prepare(plan, f, resources, allocation_size, red_button=False):
             {constant('r0',VIEW_KIND)}ldrb r0,[r0];cmp r0,#0;bne passthrough;
             {constant('r0',UI_SERVICE_PHASE)}ldrb r0,[r0];subs r0,#1;cmp r0,#1;bhi passthrough;
             {''.join(constant('r0',p)+'ldr r0,[r0];cmp r0,#0;bne passthrough;' for p in OVERLAY_BUSY)}
-            mov r8,r3;{invoke(0x10351876)}mov r3,r8;cmp r0,#0;bne passthrough;
-            movs r7,#1;str r7,[r6,#{BUTTON_HELD}];b dispatch;
+            mov r8,r3;{invoke(0x10351876)}cmp r0,#0;bne unavailable;
+            {invoke(0x10348b18)}cmp r0,#0;bne unavailable;
+            movs r0,#0x45;{invoke(worker.SLOT)}cmp r0,#0;bne unavailable;
+            mov r3,r8;movs r7,#1;str r7,[r6,#{BUTTON_HELD}];b dispatch;
+            unavailable:mov r3,r8;b passthrough;
             owned:tst r1,#{REC};bne dispatch;movs r0,#0;str r0,[r6,#{BUTTON_HELD}];b dispatch;
             passthrough:bic r3,r3,#{REC};
             dispatch:mov r0,r6;ldr r1,[r4];ldr r2,[r5];{call('live_event')}
@@ -291,7 +294,7 @@ def finish(plan, f, extension, identifiers):
         live = plan.features['live_capture_trial']
         live.pop('repeat_row')
         live.pop('one_shot_consumed_on')
-        live.update(version=30, red_button=True, menu_rows=['Red button','Android','iPhone','Both'],
+        live.update(version=31, red_button=True, menu_rows=['Red button','Android','iPhone','Both'],
                     button_roles=['Show/hide icons','Record Live photo'], button_role_offset=BUTTON_ROLE,
                     persistent_link=True, edited_cover_link=True, link_gui_buffer_offset=LINK_GUI_BUFFER,
                     cover_cancel_inputs=['playback button','shutter half-press'],
