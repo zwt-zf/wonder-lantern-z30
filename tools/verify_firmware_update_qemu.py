@@ -1043,7 +1043,9 @@ def verify_editor_retry(s, report, photo_id, movie_path, *, from_card=False,writ
                 entry['name']=remote.memory(int(regs['r0'],16),32).split(b'\0',1)[0].decode('ascii','replace')
             io_steps.append(entry)
             return {}
-        lookup = s.input(read_link,[state,photo_id,('scratch',0)],payload=b'\xff'*4,
+        # The cold lookup checks both media files in 4 KiB reads. Tracing each
+        # read of an HD take can exceed the default single-call time budget.
+        lookup = s.input(read_link,[state,photo_id,('scratch',0)],seconds=180,payload=b'\xff'*4,
                          observe=tuple(operations),capture=file_io)
         found = int(lookup['registers']['r0'],16)
         fmt = int.from_bytes(bytes.fromhex(lookup['scratch']['result']),'little')
@@ -1066,8 +1068,8 @@ def verify_editor_retry(s, report, photo_id, movie_path, *, from_card=False,writ
         device_log=s.out/'devices.log'
         start_offset=device_log.stat().st_size
         try:
-            s.input(0x103ce96e,[0x256],observe=points,capture=observe)
-            s.input(0x1046109a,[],observe=points,capture=observe)
+            s.input(0x103ce96e,[0x256],seconds=180,observe=points,capture=observe)
+            s.input(0x1046109a,[],seconds=180,observe=points,capture=observe)
         finally:
             evidence['events']=hits
             evidence['movie_display_allowed']=display_verdict(evidence['player_stages'],movie_id)
@@ -1303,9 +1305,11 @@ def main(argv=None):
     from display_session import Session
 
     device_options = None
-    if a.avc_input_reference:
-        device_options = {k: '1' for k in ('Z30_AVC_PLAYBACK_TEST', 'Z30_ISP_BOUNDARY_TEST',
+    if a.avc_input_reference or a.playback_screen_reference:
+        device_options = {k: '1' for k in ('Z30_PLAYBACK_SCALE_TEST', 'Z30_ISP_BOUNDARY_TEST',
                           'Z30_JPEG_TRANSFER_ROWS_TEST', 'Z30_LCD_SCANOUT_TEST')}
+        if a.avc_input_reference:
+            device_options['Z30_AVC_PLAYBACK_TEST'] = '1'
     if a.assisted_capture_start:
         # The no-lens sensor peer and timing inputs from the emulator's capture_start.py.
         device_options = {name: '1' for name in (

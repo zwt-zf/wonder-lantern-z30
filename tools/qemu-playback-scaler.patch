@@ -1,0 +1,87 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -79,6 +79,8 @@
+     uint32_t avc_input_base[2];
+     bool jpeg_header_test;
+     bool jpeg_pixel_test;
++    bool playback_scale_test;
++    bool playback_scale_armed;
+     bool jpeg_transfer_rows_test;
+     bool jpeg_reset_busy;
+     uint32_t jpeg_setup_regs[0x500 / 4];
+@@ -3546,9 +3548,67 @@
+     return 0; /* Shutdown is requested; this is not a validated register value. */
+ }
+
++/* Still-photo playback submits separate luma and interleaved CbCr planes.
++ * Approximate its downsampling with nearest-neighbour pixel centres. */
++static bool z30_playback_scale(Z30LabState *s)
++{
++    const uint32_t *src = s->image_transfer_config[1];
++    const uint32_t *dst = s->image_transfer_config[2];
++    unsigned sw = src[8] & 0xffff, sh = src[8] >> 16;
++    unsigned dw = dst[8] & 0xffff, dh = dst[8] >> 16;
++
++    if (src[0] != 0x09000001 || dst[0] != src[0] ||
++        src[1] != 0x10000 || dst[1] != src[1] ||
++        !dw || !dh || dw > sw || dh > sh || ((sw | dw) & 1) ||
++        sw > 4096 || sh > 4096) {
++        return false;
++    }
++    for (unsigned p = 0; p < 2; p++) {
++        unsigned ss = src[4 + p], ds = dst[4 + p];
++        if (ss < sw || ds < dw || ss > 8192 || ds > 8192 ||
++            !z30_display_ram_range(src[9 + p], (uint64_t)ss * sh) ||
++            !z30_display_ram_range(dst[9 + p], (uint64_t)ds * dh)) {
++            return false;
++        }
++    }
++    for (unsigned p = 0; p < 2; p++) {
++        unsigned ss = src[4 + p], ds = dst[4 + p];
++        unsigned sample_bytes = p ? 2 : 1;
++        g_autofree uint8_t *input = g_malloc((size_t)ss * sh);
++        g_autofree uint8_t *row = g_malloc(dw);
++
++        cpu_physical_memory_read(src[9 + p], input, (size_t)ss * sh);
++        for (unsigned y = 0; y < dh; y++) {
++            unsigned sy = (2 * y + 1) * sh / (2 * dh);
++            for (unsigned x = 0; x < dw / sample_bytes; x++) {
++                unsigned sx = (2 * x + 1) * sw / (2 * dw);
++                memcpy(row + x * sample_bytes, input + sy * ss + sx * sample_bytes,
++                       sample_bytes);
++            }
++            cpu_physical_memory_write(dst[9 + p] + (hwaddr)y * ds, row, dw);
++        }
++    }
++    fprintf(stderr, "Z30_PLAYBACK_SCALE %ux%u -> %ux%u\n", sw, sh, dw, dh);
++    s->engine_regs[7] |= 0x10;
++    z30_engine_irq(s);
++    return true;
++}
++
+ static void z30_unknown_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+ {
+     Z30LabState *s = opaque;
++    if (s->playback_scale_test && size == 4 && value == 1) {
++        if (addr == 0x201009c0) {
++            s->playback_scale_armed = true;
++            return;
++        }
++        if (addr == 0x201008a0 && s->playback_scale_armed) {
++            s->playback_scale_armed = false;
++            if (z30_playback_scale(s)) {
++                return;
++            }
++        }
++    }
+     if (z30_avc_setup_write(s, addr, size, value)) { return; }
+     if (z30_jpeg_setup_access(s, addr, size, true, &value)) { return; }
+     if (z30_capture_control_access(s, addr, size, true, &value)) { return; }
+@@ -3786,6 +3846,7 @@
+         s->image_drain_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_image_drain_tick, s);
+         s->mvd_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_mvd_complete, s);
+         s->avc_control_test = g_strcmp0(getenv("Z30_AVC_PLAYBACK_TEST"), "1") == 0;
++        s->playback_scale_test = g_strcmp0(getenv("Z30_PLAYBACK_SCALE_TEST"), "1") == 0;
+         s->jpeg_transfer_rows_test = g_strcmp0(getenv("Z30_JPEG_TRANSFER_ROWS_TEST"), "1") == 0;
+         s->jpeg_pixel_test = s->jpeg_transfer_rows_test || g_strcmp0(getenv("Z30_JPEG_PIXEL_TEST"), "1") == 0;
+ #ifndef Z30_JPEG_PIXELS
