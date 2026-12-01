@@ -1,0 +1,69 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -73,6 +73,9 @@
+     uint32_t driver_control[3];
+     bool recovery_profile;
+     bool jpeg_setup;
++    bool avc_control_test;
++    uint32_t avc_control;
++    uint32_t avc_reset;
+     bool jpeg_header_test;
+     bool jpeg_pixel_test;
+     bool jpeg_transfer_rows_test;
+@@ -3378,11 +3381,40 @@
+     return true;
+ }
+
++static bool z30_avc_setup_write(Z30LabState *s, hwaddr addr, unsigned size, uint64_t value)
++{
++    if (!s->avc_control_test || size != 4) {
++        return false;
++    }
++    switch (addr) {
++    case 0x240704f0:
++        s->avc_control = value;
++        break;
++    case 0x240704fc:
++        s->avc_reset = value;
++        break;
++    case 0x24070c00:
++    case 0x24070c24:
++        /* Setup strobes. Only observe the writes, without claiming completion. */
++        break;
++    default:
++        return false;
++    }
++    fprintf(stderr, "Z30_AVC_SETUP W %08x %08x\n", (uint32_t)addr, (uint32_t)value);
++    return true;
++}
++
+ static uint64_t z30_unknown_read(void *opaque, hwaddr addr, unsigned size)
+ {
+     Z30LabState *s = opaque;
+     int index = z30_early_index(addr);
+     uint64_t fill_value = 0;
++    if (s->avc_control_test && size == 4 &&
++        (addr == 0x240704f0 || addr == 0x240704fc)) {
++        uint32_t value = addr == 0x240704f0 ? s->avc_control : s->avc_reset;
++        fprintf(stderr, "Z30_AVC_SETUP R %08x %08x\n", (uint32_t)addr, value);
++        return value;
++    }
+     if (z30_jpeg_setup_access(s, addr, size, false, &fill_value)) { return fill_value; }
+     if (z30_exmcu_access(s, addr, size, false, &fill_value)) { return fill_value; }
+     if (z30_capture_control_access(s, addr, size, false, &fill_value)) { return fill_value; }
+@@ -3487,6 +3519,7 @@
+ static void z30_unknown_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+ {
+     Z30LabState *s = opaque;
++    if (z30_avc_setup_write(s, addr, size, value)) { return; }
+     if (z30_jpeg_setup_access(s, addr, size, true, &value)) { return; }
+     if (z30_capture_control_access(s, addr, size, true, &value)) { return; }
+     if (z30_exmcu_access(s, addr, size, true, &value)) { return; }
+@@ -3722,6 +3755,7 @@
+         s->image_process_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_image_process_tick, s);
+         s->image_drain_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_image_drain_tick, s);
+         s->mvd_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_mvd_complete, s);
++        s->avc_control_test = g_strcmp0(getenv("Z30_AVC_PLAYBACK_TEST"), "1") == 0;
+         s->jpeg_transfer_rows_test = g_strcmp0(getenv("Z30_JPEG_TRANSFER_ROWS_TEST"), "1") == 0;
+         s->jpeg_pixel_test = s->jpeg_transfer_rows_test || g_strcmp0(getenv("Z30_JPEG_PIXEL_TEST"), "1") == 0;
+ #ifndef Z30_JPEG_PIXELS

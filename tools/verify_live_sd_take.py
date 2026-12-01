@@ -151,21 +151,29 @@ def simulate(args):
               0x10199e4e,0x10199e0a,0x101894b0,0x101e38fc)
     capture_hooks = [hook(addr,service) for addr in native]
     state = g.state+report['features']['live_capture_trial']['state_offset']
-    def red():
-        down = scan_body_key(g,0,0,live.REC,0)
-        up = scan_body_key(g,0,0,0,live.REC)
-        return down[3],up[4]
+    def red(guest):
+        return [scan_body_key(guest, 0, 0, current, previous)
+                for current, previous in ((live.REC, 0), (live.REC, live.REC), (0, live.REC))]
+
+    stock_controls = Context(stock,stock)
+    stock_press = red(stock_controls)
+    suppressed_press = [scan_body_key(stock_controls, 0, 0, 0, 0)] * 3
     selected = live_preferences.FORMATS.index(args.format)
     g.settings.choose(selected+1,0x256,recording=False,selected=0)
-    if red() != (live.REC,live.REC) or posts:
+    if red(g) != stock_press or posts:
         raise ValueError('Choosing a format changed the stock red button')
     g.settings.choose(0,0x27e,recording=False,selected=selected)
     g.settings.choose(0,0x256,recording=True,selected=selected)
-    if red() != (live.REC,live.REC) or posts:
+    if red(g) != stock_press or posts:
         raise ValueError('Switching back to the stock button posted a recording')
+    # Boot from only the saved card with the stock role explicitly selected.
+    stock_restart = fresh_menu(dict(g.files))
+    stock_restart.settings.choose(selected+1, 0x256, recording=False, selected=selected)
+    if red(stock_restart) != stock_press:
+        raise ValueError('The saved stock role changed the press, hold or release after restart')
     g.settings.choose(0,0x27e,recording=False,selected=selected)
     def request_capture():
-        if red() != (0,0) or posts != [(state+w.TASK,1)]:
+        if red(g) != suppressed_press or posts != [(state+w.TASK,1)]:
             raise ValueError('Live red button failed to post exactly one capture')
         task,flags = posts.pop()
         handler = word(task+44)
@@ -173,7 +181,6 @@ def simulate(args):
             raise ValueError('The registered task cannot accept this button event')
         return handler,flags
 
-    stock_controls = Context(stock,stock)
     preemptions = []
     if args.check_queued_playback or report['features']['live_capture_trial']['version'] >= 33:
         from z30_extensions.features.live_red_button import PLAY
@@ -282,9 +289,10 @@ def simulate(args):
         # photo mode. A disabled worker must pass the next red gesture to stock.
         recorder_finished()
         selector = 0
-        edges = red()
-        if edges!=(live.REC,live.REC) or posts:
-            raise ValueError(f'Unavailable Live worker intercepted the next stock gesture: {edges}')
+        gesture = red(g)
+        if gesture != stock_press or posts:
+            raise ValueError(f'Unavailable Live worker intercepted the next stock gesture: {gesture}')
+        edges = gesture[0][3], gesture[-1][4]
         return dict(package_sha256=hashlib.sha256(blob).hexdigest(),timing=args.timing,
                     stop_polls=stop_polls,recorder_commands=commands,mode_transitions=modes,
                     stock_red_edges=edges,playback_button=controls,registered_take=False,resident_loads=boots,
@@ -409,7 +417,8 @@ def simulate(args):
                 registered_task=hex(handler),mode_transitions=modes,elapsed_ms=media.elapsed_ms,
                 cover_frame=index,decoded=streams,files=names,second_take=second,playback_button=controls,
                 cover_edit=selection,restart=reopened,resident_loads=boots,
-                settings_choices=g.settings.choices,restart_choices=cold.settings.choices,queued_cancellations=preemptions)
+                settings_choices=g.settings.choices,restart_choices=cold.settings.choices,
+                stock_role_restart=stock_restart.settings.choices,queued_cancellations=preemptions)
 
 
 if __name__ == '__main__':
