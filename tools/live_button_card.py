@@ -432,9 +432,12 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
             with av.open(str(media.movie)) as stream:
                 frame = next(f for i,f in enumerate(stream.decode(video=0),1) if i==ordinal)
                 frame.to_image().save(jpeg,format='JPEG',quality=95)
+        if existing_menu is not None:
+            from live_player_navigation import select_cover_frame
+            steps = playback_route.setdefault('frame_steps', [])
+            steps.append(select_cover_frame(player, preview[-1], times, index, visit_end=not steps))
         job = player.save(MOVIE.key,cover.key,ordinal=index+1,next_ordinal=len(times),decode_frame=decode,
-                          queued=existing_menu is not None,
-                          position_ms=round(times[index]*1000) if existing_menu is not None else None)
+                          queued=existing_menu is not None, use_player_position=existing_menu is not None)
         if existing_menu is not None:
             if job['player_state'] != 3 or len(job['jobs']) != 1 or job['decode_ordinals'] != [index+1]:
                 raise ValueError('Queued player command did not save the selected frame exactly once')

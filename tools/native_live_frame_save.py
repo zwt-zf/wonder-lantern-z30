@@ -1,7 +1,7 @@
 """Run C1.20's movie-player still-image job with modeled media and DCF allocation."""
 import io
 import struct
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 
 from unicorn import UC_HOOK_CODE
 from unicorn.arm_const import (UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0,
@@ -88,7 +88,7 @@ class FrameSave:
 
     def prepare(self, movie, cover, *, allocated=True, accepted=True, count=1, files=1, busy=False,
                 ordinal=0, next_ordinal=None, after_request=None, decode_frame=None, player_state=3,
-                position_ms=None):
+                use_player_position=False):
         self.cover, self.count, self.files = cover, count, files
         self.allocated, self.accepted = allocated, accepted
         self.jobs = []
@@ -99,23 +99,27 @@ class FrameSave:
         self.decode_frame = decode_frame
         self.decode_ordinals = []
         self.word(self.callback_slot, 0x103e5bbf if busy else 0)
-        self.guest.call(0x103e8cec, (player_state,))
-        self.guest.call(0x104e6890, (movie,))  # stock selection setter
-        if position_ms is None:
-            self.guest.call(0x104e6ad6,(ordinal,))
+        if use_player_position:
+            current = tuple(self.guest.call(fn) for fn in (0x103e8d06, 0x104e68a2, 0x104e6ae0))
+            if current != (player_state, movie, ordinal):
+                raise ValueError(f'Unexpected playback state, movie or selected frame: {current}')
         else:
-            self.receive_position(ordinal, position_ms)
+            self.guest.call(0x103e8cec, (player_state,))
+            self.guest.call(0x104e6890, (movie,))
+            self.guest.call(0x104e6ad6,(ordinal,))
 
-    def receive_position(self, ordinal, milliseconds):
-        """Supply a media descriptor to the original player, without a display surface."""
+    @contextmanager
+    def decoded_positions(self, read_position):
+        """Provide media descriptors to the stock player, without a display surface."""
         guest = self.guest
         released = []
         def media(cpu, address, *_):
             result = 0
             if address == 0x10519d08:
-                if ready:
+                position = read_position()
+                if position is not None:
                     dest = cpu.reg_read(UC_ARM_REG_R1)
-                    cpu.mem_write(dest, struct.pack('<2I', ordinal, milliseconds) + bytes(0x54))
+                    cpu.mem_write(dest, struct.pack('<2I', *position) + bytes(0x54))
                 else:
                     result = 1
             else:
@@ -127,13 +131,7 @@ class FrameSave:
             for address in (0x10519d08, 0x10519e72):
                 hook = guest.u.hook_add(UC_HOOK_CODE, media, begin=address, end=address)
                 hooks.callback(guest.u.hook_del, hook)
-            player = guest.stock.words(0x104e6d68, 1)[0] - 16
-            for ready, expected in ((True, 9), (False, 5)):
-                result = guest.call(0x105018b0, (0, 0))
-                position = guest.call(0x104e6ae0)
-                time_ms, = struct.unpack('<I', guest.u.mem_read(player + 0x1bc, 4))
-                if (result, position, time_ms, released) != (expected, ordinal, milliseconds, [ordinal]):
-                    raise ValueError('Player lost the selected position while processing media descriptors')
+            yield released
 
     def save(self, movie, cover, *, queued=False, **options):
         self.prepare(movie, cover, **options)
@@ -147,41 +145,25 @@ class FrameSave:
                     record=struct.unpack('<3I', self.guest.u.mem_read(self.record, 12)))
 
     def dispatch_save(self):
+        from live_player_navigation import player_ui_events
         guest = self.guest
-        wakes, completions, notifications = [], [], []
-
-        def wake(cpu, address, size, _):
-            wakes.append(cpu.reg_read(UC_ARM_REG_R1))
-            # The RTOS wake is scheduled after the command sender returns.
-            cpu.reg_write(UC_ARM_REG_R0, 0)
-            cpu.reg_write(UC_ARM_REG_PC, (address + size) | 1)
+        completions = []
 
         def completion(cpu, *_):
             completions.append(tuple(cpu.reg_read(reg) for reg in
                                      (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3)))
 
-        def notify_ui(cpu, *_):
-            notifications.append(cpu.reg_read(UC_ARM_REG_R0))
-            cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
-
-        hooks = []
-        try:
-            for address, callback in ((0x103e8bca, wake), (0x103e501a, completion),
-                                      (0x104e532a, notify_ui)):
-                hooks.append(guest.u.hook_add(UC_HOOK_CODE, callback, begin=address, end=address))
-            guest.call(0x1056a6c8)  # command sender used by the stock movie frame-save UI
-            if wakes != [0x800] or self.jobs or self.decode_ordinals:
-                raise ValueError('Player did not queue a single deferred frame save')
-            guest.call(0x103e853c, (0x800,))  # stock dispatch by current player state
+        with ExitStack() as hooks:
+            handle = guest.u.hook_add(UC_HOOK_CODE, completion, begin=0x103e501a, end=0x103e501a)
+            hooks.callback(guest.u.hook_del, handle)
+            wakes, notifications, waits = hooks.enter_context(player_ui_events(guest, (0x103e8bca,), 0x800))
+            guest.call(0x1055ff48)  # UI sends save, waits, matches its completion and clears it
             guest.call(0x103e853c, (0x800,))  # another wake must not replay the command
             event_base, = guest.stock.words(0x1055ff98, 1)
             if (len(completions) != 1 or completions[0][:2] != (0, 1)
-                    or notifications != [event_base + 0x10]):
+                    or wakes != [0x800] or waits != notifications or notifications != [event_base + 0x10]):
                 raise ValueError(f'Unexpected stock frame-save completions: {completions}')
             return completions[0][2:]
-        finally:
-            for hook in hooks:
-                guest.u.hook_del(hook)
 
 
 def verify_frame_save(stock, image, report):
