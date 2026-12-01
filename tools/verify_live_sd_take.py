@@ -16,6 +16,7 @@ def simulate(args):
     from z30_extensions.container import extract_eg
     from z30_extensions.features import live_capture as live, live_movie_worker as w
     from z30_extensions.features.card.ready_banner import VIEW_KIND, UI_SERVICE_PHASE, OVERLAY_BUSY
+    from z30_extensions.features.card import loader as cl, ready_banner
     from native_runtime import Context, RAM, STACK, STOP
     from live_button_card import MOVIE, PHOTO, ShutterSensor, scan_body_key, compare_playback_key, verify_cover_edit, recorder_key
     from native_live_auto import CoverCardService
@@ -29,6 +30,8 @@ def simulate(args):
     # The preference store is provided by the SD branch, whose menu layout is different.
     sys.path.insert(0, str(args.sd_checkout.resolve()/'tools'))
     from verify_sound_settings import Fixture
+    sys.path.insert(0, str(args.sd_checkout.resolve()/'tests'))
+    from test_card_loader import Camera, POOL
     stock = extract_eg(args.stock.read_bytes())
     resident = card.build_resident(stock)
     blob = args.patch.read_bytes()
@@ -36,33 +39,41 @@ def simulate(args):
     rebuilt, _ = card.build_card(stock, 'live-photo', resident, build_tag=args.build_tag)
     if card.pack(rebuilt) != blob:
         raise ValueError('Firmware source and build tag do not reproduce this card')
-    base = 0xc2c70000
+    base = POOL+card.ALIGN
     _, report = build(stock, 'live-photo', card=True, tail_base=base, resident=resident.symbols,
                       resident_id=resident.identity, build_tag=args.build_tag)
-    class GuestMemory:
-        def __init__(self,guest):
-            self.guest = guest
-
-        def address(self, address):
-            if card.BASE <= address-card.DRAM_ALIAS < card.DRAM_END:
-                return address-card.DRAM_ALIAS
-            return address
-
-        def read(self, address, size):
-            address = self.address(address)
-            self.guest.map(address, size)
-            return bytes(self.guest.u.mem_read(address,size))
-
-        def write(self, address, data):
-            self.guest.u.mem_write(self.address(address), bytes(data))
+    loader_functions = {k:int(v,16) for k,v in resident.report['features']['card_loader']['functions'].items()}
+    boots = []
 
     def fresh_menu(settings):
         guest = Fixture(stock,resident.image,report,settings,initialize=False)
         # Keep camera state separate from the simulated filesystem's descriptors.
         guest.alloc = 0x53000000
         guest.map(guest.alloc,0x100000)
-        guest.map(base,len(package.tail))
-        card.load(package,GuestMemory(guest),base,resident.identity)
+        guest.detach_file_services()
+        for edit in package.edits:
+            if card.RAM_LO<=edit.address<card.RAM_HI:
+                guest.map(edit.address,len(edit.expected))
+        guest.seed(ready_banner.LANGUAGE_KEY)
+        machine = Camera(resident.image,loader_functions,settings,guest=guest)
+        try:
+            for _ in range(cl.START):
+                if not machine.tick():
+                    raise ValueError('The resident loader did not return to its normal sensor task')
+            if machine.cell()!=(base|cl.DONE|(1<<8)) or machine.open_files or machine.freed:
+                raise ValueError(f'The resident loader failed to mount the Live card: {machine.cell():#x}')
+            banner_state = int(report['features']['ready_banner']['state'],16)
+            if int.from_bytes(machine.read_mem(banner_state,4),'little')!=ready_banner.ARMED:
+                raise ValueError('The ready banner did not initialize during the resident load')
+            for edit in package.edits:
+                expected = card.relocate(edit.replacement,edit.relocs,base-package.link_base)
+                if guest.u.mem_read(edit.address,len(expected))!=expected:
+                    raise ValueError(f'Card edit at {edit.address:#x} is not visible to the guest')
+            boots.append(dict(ticks=cl.START,log=settings[r'A:\Z30\WL.LOG'].decode('ascii').strip(),
+                              applied_edits=len(package.edits)))
+        finally:
+            machine.detach()
+        guest.attach_file_services()
         def register(cpu,address,*_):
             arg = cpu.reg_read(UC_ARM_REG_R0)
             if address in (0x10199d78,0x10219876):
@@ -82,7 +93,7 @@ def simulate(args):
         guest.u.mem_write(page+22,struct.pack('<HH',row,0))
         guest.call(guest.f['bitrate_action'],(page,))
 
-    g = fresh_menu({})
+    g = fresh_menu({r'A:\Z30\WL.PATCH':blob})
     u = g.u
     args.output.mkdir(parents=True, exist_ok=False)
     media = VirtualCamera(args.output)
@@ -244,7 +255,7 @@ def simulate(args):
             raise ValueError(f'Unavailable Live worker intercepted the next stock gesture: {edges}')
         return dict(package_sha256=hashlib.sha256(blob).hexdigest(),timing=args.timing,
                     stop_polls=stop_polls,recorder_commands=commands,mode_transitions=modes,
-                    stock_red_edges=edges,playback_button=controls,registered_take=False)
+                    stock_red_edges=edges,playback_button=controls,registered_take=False,resident_loads=boots)
     if pc != STOP or modes != [1,0] or commands != [4,5] or word(state+w.ACTIVE) or word(state+w.READY)!=1:
         raise ValueError(f'Capture failed to return to photo mode ({pc:#x}, {modes}, {media.events})')
     generation,photo,movie = struct.unpack('<3I',u.mem_read(state+live.SHUTTER_FRAME,12))
@@ -364,7 +375,7 @@ def simulate(args):
                 stop_polls=stop_polls,retried_rejected_start=args.timing!='normal',events=media.events,
                 registered_task=hex(handler),mode_transitions=modes,elapsed_ms=media.elapsed_ms,
                 cover_frame=index,decoded=streams,files=names,second_take=second,playback_button=controls,
-                cover_edit=selection,restart=reopened)
+                cover_edit=selection,restart=reopened,resident_loads=boots)
 
 
 if __name__ == '__main__':
