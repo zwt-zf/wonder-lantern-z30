@@ -15,6 +15,77 @@ PLAYER_BUSY_CALLBACK = 0xC1821BA4  # stock player checks this before commands 0x
 ACCEPT = (0x256, 0x25B, 0x27E)
 
 
+def install_saved_cover_return(plan, functions):
+    """Wrap Save current frame only on the paused movie's Edit video page."""
+    from . import live_capture as cap, live_auto_export as auto
+    from .live_huawei import DCF_PATH, DCF_SUCCESS
+
+    im = plan.image
+    paused = FULL_SCREEN + 22 * 44
+    menu = FULL_SCREEN + 56 * 44
+    meta = im.words(menu + 40, 1)[0]
+    controls, dispatch, shape = im.words(meta + 12, 3)
+    if (im.words(menu, 1)[0], shape & 0xffff, im.words(controls + 28 + 24, 1)[0]) != (57 << 16 | 3, 2, 0x24fa):
+        raise ValueError('Unexpected C1.20 Edit video / Save current frame row')
+    stock = 0x10520ba2
+    action = plan.alloc(bytes(512))
+    selected = f'movw r0,#{SELECTED_FILE};{invoke(0x10465984)}'
+    # Keep the edit identity on this GUI invocation's stack/registers. The
+    # media worker may produce another selector or the card may be removed.
+    code = f'''push {{r4-r11,r12,lr}}; sub sp,#40; mov r11,r0; movs r4,#0;
+        {invoke(functions['live_state'])} cbz r0,save; mov r4,r0;
+        ldr r0,[r4];cmp r0,#3;bne ordinary;
+        ldr r5,[r4,#{cap.EDIT_MOVIE}];ldr r6,[r4,#{cap.EDIT_SERIAL}];
+        ldr r7,[r4,#{cap.CARD_EPOCH}];ldr r8,[r4,#{cap.FRAME_SAVE}];
+        ldr r10,[r4,#{cap.HISTORY_CHANGE}];tst r8,#1;bne ordinary;
+        {selected}cmp r0,r5;beq save;ordinary:movs r4,#0;
+        save:mov r0,r11;{invoke(stock)}mov r11,r0;cmp r4,#0;beq done;
+        adds r8,#2;beq done;bl matches;cmp r0,#0;beq done;
+        {invoke(0x1046109a)}{constant('r1',paused)}cmp r0,r1;bne done;
+        {invoke(0x1043f046)}cmp r0,#2;beq done;
+        ldr r9,[r4,#{cap.FRAME_SAVE+4}];cmp r9,#0;beq done;
+        mov r0,sp;movs r1,#36;{invoke(0x10199c40)}
+        mov r0,r9;mov r1,sp;{invoke(DCF_PATH)}{constant('r1',DCF_SUCCESS)}cmp r0,r1;bne done;
+        ldr r0,[sp,#32];cmp r0,#29;bne done;
+        mov r0,sp;addw r1,r4,#{cap.AUTO+auto.PATH};movs r2,#30;
+        path:ldrb r3,[r0],#1;ldrb r12,[r1],#1;cmp r3,r12;bne done;subs r2,#1;bne path;
+        {selected}cmp r0,r5;bne done;bl matches;cbz r0,done;
+        movw r0,#{SELECTED_FILE};mov r1,r9;{invoke(0x10465990)}
+        {selected}cmp r0,r9;bne done;
+        {invoke(0x1040dfdc)}movw r1,#1000;{invoke(0x1040b71a)}
+        done:mov r0,r11;add sp,#40;pop {{r4-r11,r12,pc}};
+        matches: dmb ish;ldr r0,[r4,#{cap.EDIT_SERIAL}];cmp r0,r6;bne no;
+        ldr r0,[r4,#{cap.CARD_EPOCH}];cmp r0,r7;bne no;
+        ldr r0,[r4,#{cap.HISTORY_CHANGE}];cmp r0,r10;bne no;
+        ldr r0,[r4,#{cap.FRAME_SAVE}];cmp r0,r8;bne no;
+        ldr r0,[r4,#{cap.AUTO+auto.GEN}];cmp r0,r8;bne no;
+        ldr r0,[r4,#{cap.AUTO+auto.CLOSED}];cmp r0,r8;bne no;
+        dmb ish;ldr r0,[r4,#{cap.FRAME_SAVE+8}];cmp r0,r5;bne no;
+        movs r0,#1;bx lr;no:movs r0,#0;bx lr;'''
+    plan.put(action, assemble(code, action, 512))
+    row = bytearray()
+    seen = set()
+    table = im.words(dispatch + 4, 1)[0]
+    for index in range(100):
+        event, handler, predicate, dest = im.words(table + 16 * index, 4)
+        if event in ACCEPT:
+            if (handler, predicate, dest) != (stock | 1, 0, 74):
+                raise ValueError('Unexpected C1.20 Save current frame activation')
+            handler = action | 1
+            seen.add(event)
+        row.extend(struct.pack('<4I', event, handler, predicate, dest))
+        if event == 0x31e:
+            break
+    else:
+        raise ValueError('Missing Save current frame event terminator')
+    if seen != set(ACCEPT):
+        raise ValueError('Incomplete Save current frame controls')
+    save_events = plan.alloc(row)
+    tables = plan.alloc(im.read(dispatch, 4) + struct.pack('<I', save_events))
+    plan.edit(im.rom(meta + 16), struct.pack('<I', tables), 'Return a completed Live edit to its indexed cover')
+    return hex(action | 1)
+
+
 def install(plan, functions, label, identifier, red_button=False):
     from . import live_capture as cap
 
@@ -137,7 +208,8 @@ def install(plan, functions, label, identifier, red_button=False):
     plan.edit(im.rom(META+12), struct.pack('<3I', ascii_controls, new_dispatch, header[5]+1),
               'Add Live cover selection to photo preview Retouch')
     seed_record(plan, PAGE, init, 'Prepare playback Live cover label')
-    return dict(page=hex(PAGE), row=count, action=hex(action), selected_property=hex(SELECTED_FILE),
+    finished = dict(saved_cover_action=install_saved_cover_return(plan, functions)) if red_button else {}
+    return dict(**finished, page=hex(PAGE), row=count, action=hex(action), selected_property=hex(SELECTED_FILE),
                 edit_movie_offset=cap.EDIT_MOVIE, edit_preference_offset=cap.EDIT_PREF,
                 history_entry_size=live_history.ENTRY_SIZE,
                 fallback_page=hex(PLAYBACK_FALLBACK), busy_callback_slot=hex(PLAYER_BUSY_CALLBACK),
