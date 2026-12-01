@@ -74,12 +74,17 @@ class ShutterSensor:
         self.result = self.request+64
         ctx.u.mem_write(self.request+8,struct.pack('<III',self.request+128,self.request+160,self.request+256))
         ctx.u.mem_write(self.request+128,struct.pack('<H5B',2026,11,29,12,0,0))
-        for address in (worker.SLOT,still.ALLOCATE,0x10199bb0,0x10199baa):
-            ctx.u.hook_add(UC_HOOK_CODE,self.service,begin=address,end=address)
+        self.hooks = [ctx.u.hook_add(UC_HOOK_CODE,self.service,begin=address,end=address)
+                      for address in (worker.SLOT,still.ALLOCATE,0x10199bb0,0x10199baa)]
+
+    def detach(self):
+        for handle in self.hooks:
+            self.ctx.u.hook_del(handle)
+        self.hooks.clear()
 
     def service(self, cpu, address, size, data):
         if address == worker.SLOT:
-            value = self.body['owner']
+            value = self.body['owner'] if cpu.reg_read(UC_ARM_REG_R0) == 0x45 else self.body.get('still_owner',0)
         elif address == still.ALLOCATE:
             cpu.mem_write(self.result,struct.pack('<3I',1,1,PHOTO.key))
             value = 0x04370080
@@ -256,7 +261,8 @@ def cold_edit(stock,image,report,state,media,destination,name,record,running,exp
         card.detach_services()
 
 
-def verify_cover_edit(card,service,report,state,media,destination,expected_format,cold=None):
+def verify_cover_edit(card,service,report,state,media,destination,expected_format,cold=None,existing_menu=None,
+                      return_to_shooting=None):
     """Open this capture's original photo and resave a later frame as its cover."""
     import av
     from live_photo_export import read_clip, match_camera_cover
@@ -265,8 +271,29 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
 
     guest = card.guest
     editor = report['features']['live_capture_trial']['photo_editor']
+    action = int(editor['action'],16)
+    if existing_menu is not None:
+        from z30_extensions.features.live_photo_editor import ACCEPT
+        def word(addr):
+            return int.from_bytes(guest.u.mem_read(addr,4),'little')
+        metadata = word(int(editor['page'],16)+40)
+        row = editor['row']
+        if (word(metadata+20) & 0xffff) != row+1:
+            raise ValueError('The installed Retouch menu lacks its Live row')
+        table = word(word(metadata+16)+4*row)
+        handlers = {}
+        for i in range(100):
+            event, handler = struct.unpack('<2I',guest.u.mem_read(table+16*i,8))
+            if event == 0x31e:
+                break
+            if event in ACCEPT:
+                handlers[event] = handler
+        if set(handlers)!=set(ACCEPT) or set(handlers.values())!={action|1}:
+            raise ValueError('Retouch selection is not bound to the card editor')
+        action = handlers[ACCEPT[0]]
     selected = int(editor['selected_property'],16)
-    player = FrameSave(guest,report)
+    player = FrameSave(guest,report,existing_menu=existing_menu)
+    menu = report['features'].get('menu_framework') or report['features']['shutter_sound']
     guest.seed(selected)
     Context.set(guest,selected,PHOTO.key)
     preview = []
@@ -299,7 +326,7 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
         live = report['features']['live_capture_trial']
         card.scratch=state+live.get('link_gui_buffer_offset',cap.LINK_STATE+40)
         try:
-            guest.call(int(editor['action'],16),limit=25_000_000+256*media.movie.stat().st_size)
+            guest.call(action,limit=25_000_000+256*media.movie.stat().st_size)
         finally:
             card.scratch=previous
     if cold:
@@ -356,8 +383,13 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
     open_editor()
     if preview!=[MOVIE.key] or armed()!=3:
         raise ValueError(f'Photo editor did not open this capture: {preview}, {armed()}')
-    event = int(report['features']['shutter_sound']['functions']['live_event'],16)
-    guest.call(event,(state,0,0,worker.MOVIE))
+    event = int(menu['functions']['live_event'],16)
+    if existing_menu is None:
+        guest.call(event,(state,0,0,worker.MOVIE))
+    else:
+        if scan_body_key(guest,0,0,worker.MOVIE,0)[3]!=worker.MOVIE:
+            raise ValueError('The Live handler consumed the stock red button in playback')
+        scan_body_key(guest,0,0,0,worker.MOVIE)
     if armed()!=3 or any(guest.u.mem_read(state+worker.ACTIVE,4)):
         raise ValueError('Red button started another recording during cover selection')
 
@@ -369,10 +401,10 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
         for before,gesture in ((2,'playback'),(0,'half-press'),(0,'playback'),(2,'half-press')):
             if cancelled:
                 # The user selects the format/Off, then browses back to the photo.
-                live_arm = int(report['features']['shutter_sound']['functions']['live_arm'],16)
+                live_arm = int(menu['functions']['live_arm'],16)
                 guest.call(live_arm,(state,before))
                 Context.set(guest,selected,PHOTO.key)
-                guest.call(int(editor['action'],16))
+                guest.call(action)
             # A held switch or another control must not spend the edit.
             scan_body_key(guest,worker.HALF,worker.HALF,PLAY,PLAY)
             if armed()!=3:
@@ -391,7 +423,7 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
         # Model selecting the original photo in playback again; its take is
         # still the one recorded before cancellation.
         Context.set(guest,selected,PHOTO.key)
-        guest.call(int(editor['action'],16))
+        guest.call(action)
         if armed()!=3 or preview[-1]!=MOVIE.key:
             raise ValueError('Returning to the original photo could not reopen its movie')
 
@@ -476,11 +508,13 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
     guest.u.hook_add(UC_HOOK_CODE,post,begin=0x10199cdc,end=0x10199cdc)
     if cancelled:
         Context.set(guest,selected,PHOTO.key)
-        guest.call(int(editor['action'],16))
+        guest.call(action)
         if armed()!=3:
             raise ValueError('Could not reopen the edit after saving its first replacement')
         scan_body_key(guest,0,0,PLAY,0)
         scan_body_key(guest,0,0,0,PLAY)
+    if return_to_shooting is not None:
+        return_to_shooting()
     scan_body_key(guest,0,0,worker.MOVIE,0)
     if not any(guest.u.mem_read(state+worker.ACTIVE,4)) or posted!=[1]:
         raise ValueError('Red button failed to queue another take after the saved cover')

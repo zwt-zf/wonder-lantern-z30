@@ -13,12 +13,10 @@ import tempfile
 import av
 from PIL import Image, ImageDraw, ImageFont
 
-from build_live_capture_trial import verify_format_menu, verify_worker
 from live_photo_export import match_camera_cover, read_clip
 from live_media_checks import check_android, media_fingerprint, verify_pair
 from native_live_export import export_huawei
 from native_live_playback import CardItem, PlaybackCard
-from native_live_frame_save import FrameSave
 from native_runtime import Context, read_live_image
 from z30_extensions import live_preferences
 from z30_extensions.platform.z30_120 import StockImage
@@ -29,6 +27,7 @@ FRAME_SIZES = {'360p': (640, 360), '1080p': (1920, 1080), '2160p': (3840, 2160)}
 
 
 def read_live_build(path, stock):
+    from build_live_capture_trial import verify_format_menu
     image, report = read_live_image(path)
     if report['features']['live_capture_trial'].get('red_button'):
         raise ValueError('Use tools/verify_live_button_worker.py for a photo-mode red-button image')
@@ -126,6 +125,8 @@ class VirtualCamera:
 
 
 def simulate(stock, image, report, output, cover_index, previous_cover_index=None, layout="huawei", early_close=False, shutter_only=False, press_ms=500, fps=FPS, settings_record=None, frame_size=FRAME_SIZES['360p']):
+    from build_live_capture_trial import verify_worker
+    from native_live_frame_save import FrameSave
     camera = VirtualCamera(output, press_ms, fps, frame_size)
     live = report['features']['live_capture_trial']
     restored_settings = settings_record is not None

@@ -11,12 +11,13 @@ from z30_extensions.features.live_huawei import PLAYBACK_WORK_SIZE
 
 
 class CoverCardService:
-    def __init__(self, card, report):
+    def __init__(self, card, report, menu_base=RAM):
         self.card = card
         self.guest = card.guest
         live = report['features']['live_capture_trial']
-        self.entry = int(report['features']['shutter_sound']['functions']['live_entry'],16)
-        self.state = RAM + live['state_offset']
+        menu = report['features'].get('menu_framework') or report['features']['shutter_sound']
+        self.entry = int(menu['functions']['live_entry'],16)
+        self.state = menu_base + live['state_offset']
         self.watch = self.state + live['auto_export_offset']
         self.workspace = self.state + live.get('auto_workspace_offset', live['auto_export_offset']+auto.WORK)
         self.request = self.guest.stock.words(0x102c8730, 1)[0]

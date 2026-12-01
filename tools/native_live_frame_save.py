@@ -7,23 +7,30 @@ from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_AR
 
 from native_runtime import Context, RAM
 from z30_extensions.features import live_frame_save as frame
-from z30_extensions.features.sound_layout import STATE_ANCHOR, MAGIC, SUCCESS
+try:
+    from z30_extensions.features.sound_layout import STATE_ANCHOR, MAGIC, SUCCESS
+except ModuleNotFoundError as exc:
+    if exc.name != 'z30_extensions.features.sound_layout':
+        raise
+    from z30_extensions.features.menu.layout import STATE_ANCHOR, MAGIC, SUCCESS
 
 
 class FrameSave:
-    def __init__(self, guest, report, initialized=True):
+    def __init__(self, guest, report, initialized=True, existing_menu=None):
         self.guest = guest
         self.output = RAM + 0xc1000
         self.handle = RAM + 0xc2000
         live = report['features']['live_capture_trial']
-        self.record = RAM + live['state_offset'] + live['frame_save']['record_offset']
+        menu_base = RAM if existing_menu is None else existing_menu
+        self.record = menu_base + live['state_offset'] + live['frame_save']['record_offset']
         guest.map(0xc2900000, 0x12000)
         self.callback_slot = guest.stock.words(0x1021f17c, 1)[0] - 12
         guest.map(self.callback_slot, 32)
         self.decode_request, = guest.stock.words(0x10519ecc,1)
         guest.map(self.decode_request,32)
-        self.word(STATE_ANCHOR + 16, RAM if initialized else 0)
-        self.word(RAM + 56, MAGIC)
+        if existing_menu is None:
+            self.word(STATE_ANCHOR + 16, RAM if initialized else 0)
+            self.word(RAM + 56, MAGIC)
         # The player reads these dimensions to prepare the native image job.
         guest.u.mem_write(self.handle, struct.pack('<3H', 0, 360, 640))
         self.stubs = {
