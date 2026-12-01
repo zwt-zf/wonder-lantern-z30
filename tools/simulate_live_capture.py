@@ -30,7 +30,8 @@ FRAME_SIZES = {'360p': (640, 360), '1080p': (1920, 1080), '2160p': (3840, 2160)}
 def camera_jpeg(image):
     """Encode a synthetic camera frame and its own embedded playback thumbnail."""
     full = io.BytesIO()
-    image.save(full, format='JPEG', quality=95)
+    # The Z30 playback driver configures its output planes for a 4:2:2 preview.
+    image.save(full, format='JPEG', quality=95, subsampling='4:2:2')
     preview = io.BytesIO()
     with Image.open(full) as thumbnail:
         thumbnail.thumbnail((160, 120))

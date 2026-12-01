@@ -664,7 +664,95 @@ def inspect_jpeg_input(remote, trace, reference):
                     reference_sha256=hashlib.sha256(data).hexdigest())
 
 
-def inspect_stock_photo(session, photo_id,asset='photo', jpeg_reference=None):
+def inspect_jpeg_planes(remote, trace, reference, source):
+    """Compare the two guest output buffers with an independent FFmpeg decode."""
+    import av
+    from PIL import Image, ImageChops
+
+    jobs = re.findall(rb'^Z30_JPEG_PIXELS source=(\w+) bytes=(\d+) y=(\w+) cbcr=(\w+) '
+                      rb'size=(\d+)x(\d+) stride=(\d+)$', trace, re.M)
+    if len(jobs) != 1:
+        raise ValueError('Expected one JPEG pixel transfer for the requested photo')
+    addr, size, yaddr, caddr, width, height, stride = jobs[0]
+    w, h, stride = int(width), int(height), int(stride)
+    yaddr, caddr = int(yaddr, 16), int(caddr, 16)
+    if (int(addr, 16) != int(source['address'], 16) or int(size) != source['bytes']
+            or (w, h) != tuple(source['decoded_size']) or w % 2 or not w <= stride <= 8192):
+        raise ValueError('Pixel transfer does not match the selected JPEG input')
+    offset = source['file_table_offset']
+    compressed = b'\xff\xd8' + reference.read_bytes()[offset:offset + int(size) - 2]
+    decoder = av.CodecContext.create('mjpeg', 'r')
+    frames = decoder.decode(av.Packet(compressed))
+    if len(frames) != 1 or frames[0].format.name not in ('yuvj422p', 'yuv422p'):
+        raise ValueError('Independent decoder did not return a 4:2:2 frame')
+
+    def unpad(data, pitch, row):
+        return b''.join(data[i*pitch:i*pitch+row] for i in range(h))
+
+    y = unpad(remote.memory(yaddr, stride*h), stride, w)
+    uv = unpad(remote.memory(caddr, stride*h), stride, w)
+    planes = {}
+    for name, actual, row, plane in zip(('Y', 'Cb', 'Cr'), (y, uv[::2], uv[1::2]),
+                                        (w, w//2, w//2), frames[0].planes):
+        expected = unpad(bytes(plane), plane.line_size, row)
+        err = ImageChops.difference(Image.frombytes('L', (row, h), actual),
+                                    Image.frombytes('L', (row, h), expected)).getextrema()[1]
+        if err > 2:
+            raise ValueError(f'{name} plane differs from independent decode by {err}/255')
+        planes[name] = dict(samples=len(actual), max_error=err, sha256=hashlib.sha256(actual).hexdigest())
+    return dict(y_address=hex(yaddr), cbcr_address=hex(caddr), stride=stride, planes=planes)
+
+
+def inspect_playback_scanout(session, device_log, start_offset):
+    """Read visible picture rows from the LCD buffers beneath the separate UI overlay."""
+    with device_log.open('rb') as log:
+        log.seek(start_offset)
+        displays = re.findall(rb'^Z30_LCD_SCANOUT frame=(\d+) y=(0x\w+) uv=(0x\w+).*?'
+                              rb'size=(\d+)x(\d+) input=(NV12|NV16) y_stride=(\d+) uv_stride=(\d+)',
+                              log.read(), re.M)
+    if not displays:
+        raise ValueError('The LCD model did not report a scanout during playback')
+    frame, ya, ca, width, height, layout, ys, cs = displays[-1]
+    w, h = int(width), int(height)
+    if w % 2 or w < 8 or h < 8 or not w <= int(ys) <= 8192 or not w <= int(cs) <= 8192:
+        raise ValueError('Unexpected LCD geometry')
+    bands = []
+    for row in (h//4, h//2, 3*h//4):
+        uvrow = row//2 if layout == b'NV12' else row
+        y = session.remote.memory(int(ya, 16) + row*int(ys), w)
+        uv = session.remote.memory(int(ca, 16) + uvrow*int(cs), w)
+        bands.append(dict(row=row, y_range=[min(y), max(y)],
+                          cb_range=[min(uv[::2]), max(uv[::2])],
+                          cr_range=[min(uv[1::2]), max(uv[1::2])]))
+    return dict(last_logged_frame=int(frame), y_address=ya.decode(), cbcr_address=ca.decode(),
+                size=[w, h], layout=layout.decode(), rows=bands)
+
+
+def compare_playback_screen(screen, reference):
+    """Compare the visible photo, excluding the filename and counter overlays."""
+    from PIL import Image, ImageChops, ImageStat
+
+    with Image.open(screen) as lcd, Image.open(reference) as photo:
+        width, height = lcd.size
+        scale = min(width/photo.width, height/photo.height)
+        size = round(photo.width*scale), round(photo.height*scale)
+        left, top = round((width-size[0])/2), round((height-size[1])/2)
+        first, last = max(36, top), min(height-66, top+size[1])
+        if last <= first:
+            raise ValueError('No unobstructed photo area on the LCD')
+        expected = photo.convert('RGB').resize(size, Image.Resampling.NEAREST)
+        expected = expected.crop((0, first-top, size[0], last-top))
+        visible = lcd.convert('RGB').crop((left, first, left+size[0], last))
+        difference = ImageChops.difference(visible, expected)
+        mean = ImageStat.Stat(difference).mean
+        if max(mean) > 4:
+            raise ValueError(f'LCD picture differs from the selected cover: mean RGB errors {mean}')
+        return dict(reference_sha256=hashlib.sha256(reference.read_bytes()).hexdigest(),
+                    compared_pixels=visible.width*visible.height, mean_rgb_error=mean)
+
+
+def inspect_stock_photo(session, photo_id,asset='photo', jpeg_reference=None, inspect_planes=False,
+                        screen_reference=None):
     """Request the indexed item from stock Retouch and record what the player accepted."""
     def call(address, args=()):
         return int(session.input(address, list(args))['registers']['r0'], 16)
@@ -695,11 +783,16 @@ def inspect_stock_photo(session, photo_id,asset='photo', jpeg_reference=None):
         if stop:
             evidence['emulator_stop'] = stop.decode('ascii',errors='replace')
         signature = b'write addr=0x24072004 size=4 value=0x00000001 pc=0x101a0650'
+        if inspect_planes:
+            signature = b'read addr=0x24072470 size=4 value=0x00000000 pc=0x1019ff86'
         if not isinstance(exc, RuntimeError) or not jpeg_reference or signature not in stop:
             raise
         if display_verdict(evidence['stages'], photo_id) is not True:
             raise ValueError('The stock player did not accept the requested JPEG before submission') from exc
         evidence['jpeg_input'] = inspect_jpeg_input(session.remote, trace, jpeg_reference)
+        if inspect_planes:
+            evidence['jpeg_output'] = inspect_jpeg_planes(session.remote, trace, jpeg_reference,
+                                                         evidence['jpeg_input'])
         return
     finally:
         if asset=='movie':
@@ -709,8 +802,17 @@ def inspect_stock_photo(session, photo_id,asset='photo', jpeg_reference=None):
         raise ValueError('Stock refresh returned without the expected JPEG submission stop')
     session.run_for(2)
     evidence.update(selected=hex(call(0x10465984, [0x3d10])), page=hex(call(0x1046109a)))
+    if (asset == 'photo' and session.device_options.get('Z30_LCD_SCANOUT_TEST') == '1'
+            and session.device_options.get('Z30_JPEG_TRANSFER_ROWS_TEST') == '1'):
+        evidence['lcd_picture'] = inspect_playback_scanout(session, device_log, start_offset)
     report.write_text(json.dumps(evidence, indent=2), encoding='utf-8')
     session.frame(f'stock-{asset}-result')
+    if screen_reference:
+        if evidence['selected'] != hex(photo_id) or 'lcd_picture' not in evidence:
+            raise ValueError('Expected the selected photo on the modeled LCD')
+        evidence['screen_comparison'] = compare_playback_screen(
+            session.out / f'stock-{asset}-result.png', screen_reference)
+        report.write_text(json.dumps(evidence, indent=2), encoding='utf-8')
 
 
 def prepare_playback_card(session):
@@ -989,6 +1091,9 @@ def main(argv=None):
     p.add_argument('--inspect-stock-photo', action='store_true',
                    help='Select an indexed JPEG from stock Retouch and capture the result; optionally run the physical key test first')
     p.add_argument('--inspect-jpeg-input', type=Path, help='Compare the stopped stock JPEG input to this local DCF photo')
+    p.add_argument('--inspect-jpeg-planes', action='store_true',
+                   help='Also compare the guest Y/Cb/Cr output at the decoder completion interrupt')
+    p.add_argument('--playback-screen-reference', type=Path, help='Compare the visible stock LCD photo with this JPEG')
     p.add_argument('--inspect-player-movie',help='Observe the indexed movie in stock playback, or open it through the Live row with --photo-editor and a modeled capture association')
     p.add_argument('--playback-from-liveview', action='store_true',
                    help='Start the stock playback test from the emulator shooting UI fixture instead of My Menu')
@@ -1036,6 +1141,11 @@ def main(argv=None):
         p.error('--playback-from-liveview requires a playback test')
     if a.inspect_jpeg_input and (not a.inspect_stock_photo or a.image or not a.inspect_jpeg_input.is_file()):
         p.error('--inspect-jpeg-input requires a local JPEG reference and a stock photo inspection')
+    if a.inspect_jpeg_planes and not a.inspect_jpeg_input:
+        p.error('--inspect-jpeg-planes requires --inspect-jpeg-input')
+    if a.playback_screen_reference and (not a.inspect_stock_photo or a.inspect_jpeg_input
+                                        or not a.playback_screen_reference.is_file()):
+        p.error('--playback-screen-reference requires an uninterrupted stock photo inspection and a local JPEG')
     if a.inspect_stock_photo and (not a.index_playback_card or not a.playback_file
                                   or a.image or a.stock_video_start or (a.photo_record_probe and not a.playback_key_probe)):
         p.error('--inspect-stock-photo requires a standalone indexed stock JPEG or a stock playback key test')
@@ -1178,7 +1288,8 @@ def main(argv=None):
             s.write_audit()
         if a.inspect_stock_photo and not a.playback_key_probe:
             photo = verify_card_file()
-            inspect_stock_photo(s, int(photo['photo_id'], 16), jpeg_reference=a.inspect_jpeg_input)
+            inspect_stock_photo(s, int(photo['photo_id'], 16), jpeg_reference=a.inspect_jpeg_input,
+                                inspect_planes=a.inspect_jpeg_planes, screen_reference=a.playback_screen_reference)
             return
         if a.stock_video_start and a.playback_file:
             verify_card_file()
@@ -1251,7 +1362,8 @@ def main(argv=None):
             if a.playback_file:
                 photo = verify_card_file()
                 if a.inspect_stock_photo:
-                    inspect_stock_photo(s, int(photo['photo_id'], 16), jpeg_reference=a.inspect_jpeg_input)
+                    inspect_stock_photo(s, int(photo['photo_id'], 16), jpeg_reference=a.inspect_jpeg_input,
+                                        inspect_planes=a.inspect_jpeg_planes, screen_reference=a.playback_screen_reference)
         if a.playback_key_probe and not a.photo_record_probe:
             playback_press()
             return

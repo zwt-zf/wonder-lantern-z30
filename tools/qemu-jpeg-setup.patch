@@ -1,19 +1,190 @@
 --- a/hw/arm/nikon-z30-display.c
 +++ b/hw/arm/nikon-z30-display.c
-@@ -68,6 +68,9 @@
+@@ -3,6 +3,10 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
+ /* Minimal research machine. This is NOT a Nikon EXPEED peripheral model. */
+ #include "qemu/osdep.h"
++#include "qemu/units.h"
++#ifdef Z30_JPEG_PIXELS
++#include <turbojpeg.h>
++#endif
+ #include "qemu/cutils.h"
+ #include "qemu/error-report.h"
+ #include "qapi/error.h"
+@@ -68,6 +72,12 @@
      uint32_t serial_config[11][0x68 / 4];
      uint32_t driver_control[3];
      bool recovery_profile;
 +    bool jpeg_setup;
++    bool jpeg_header_test;
++    bool jpeg_pixel_test;
++    bool jpeg_transfer_rows_test;
 +    bool jpeg_reset_busy;
 +    uint32_t jpeg_setup_regs[0x500 / 4];
      bool graphics_profile;
      Z30GPU *gpu;
      uint32_t display_regs[0xc000 / 4];
-@@ -3137,8 +3140,51 @@
-+/* Opt-in C1.20 JPEG configuration probe. Startup clears channel fields,
-+ * sets bit 31 in the request register, then polls the separate busy bit.
-+ * Job submission, IRQ and output pixels remain with the unknown device. */
+@@ -3134,11 +3144,246 @@
+     return false;
+ }
+
++#ifdef Z30_JPEG_PIXELS
++/* Only a baseline, interleaved scan is supported. Read through its own EOI,
++ * ignoring stuffed FF bytes and restart markers within entropy data. */
++static GByteArray *z30_jpeg_scan(uint32_t src)
++{
++    g_autoptr(GByteArray) bytes = g_byte_array_new();
++    size_t pos = 2;
++    bool scan = false;
++
++    for (size_t size = 4096; size <= 16 * MiB; size += 4096) {
++        if (!z30_display_ram_range(src, size)) {
++            return NULL;
++        }
++        g_byte_array_set_size(bytes, size);
++        cpu_physical_memory_read(src + size - 4096, bytes->data + size - 4096, 4096);
++        while (pos + 4 <= size) {
++            if (scan && bytes->data[pos] != 0xff) {
++                pos++;
++                continue;
++            }
++            unsigned marker = bytes->data[pos + 1];
++            if (bytes->data[pos] != 0xff) {
++                return NULL;
++            }
++            if (marker == 0xff) {
++                pos++;
++            } else if (scan) {
++                if (marker == 0xd9) {
++                    g_byte_array_set_size(bytes, pos + 2);
++                    return g_steal_pointer(&bytes);
++                }
++                if (marker != 0 && (marker < 0xd0 || marker > 0xd7)) {
++                    return NULL;
++                }
++                pos += 2;
++            } else {
++                unsigned len = lduw_be_p(bytes->data + pos + 2);
++                if (len < 2) {
++                    return NULL;
++                }
++                if (pos + 2 + len > size) {
++                    break;
++                }
++                pos += 2 + len;
++                scan = marker == 0xda;
++            }
++        }
++    }
++    return NULL;
++}
++
++static bool z30_jpeg_pixels(Z30LabState *s)
++{
++    uint32_t *r = s->jpeg_setup_regs;
++    unsigned w = r[0x418 / 4], h = r[0x41c / 4];
++    unsigned stride = r[0x410 / 4];
++    uint32_t ya = r[0x430 / 4], ca = r[0x434 / 4], src = r[0x440 / 4];
++    size_t len = (size_t)stride * h;
++    if (r[0] != 0x39 || !w || !h || (w & 1) || w > 8192 || h > 8192 ||
++        stride < w || stride > 8192 || len > 32 * MiB || r[0x414 / 4] != stride ||
++        r[0x420 / 4] || r[0x424 / 4] || r[0x428 / 4] ||
++        w != r[0x01c / 4] || h != r[0x018 / 4] ||
++        !z30_display_ram_range(ya, len) || !z30_display_ram_range(ca, len) ||
++        ((uint64_t)ya < (uint64_t)ca + len && (uint64_t)ca < (uint64_t)ya + len)) {
++        return false;
++    }
++    g_autoptr(GByteArray) bytes = z30_jpeg_scan(src);
++    if (!bytes) {
++        return false;
++    }
++    tjhandle decoder = tjInitDecompress();
++    if (!decoder) {
++        return false;
++    }
++    int dw, dh, sampling, color;
++    if (tjDecompressHeader3(decoder, bytes->data, bytes->len, &dw, &dh, &sampling, &color) ||
++        dw != w || dh != h || sampling != TJSAMP_422 || color != TJCS_YCbCr) {
++        tjDestroy(decoder);
++        return false;
++    }
++    g_autofree uint8_t *y = g_malloc((size_t)w * h);
++    g_autofree uint8_t *uv = g_malloc((size_t)w * h);
++    g_autofree uint8_t *row = g_malloc(w);
++    uint8_t *planes[] = { y, uv, uv + (size_t)w * h / 2 };
++    int strides[] = { w, w / 2, w / 2 };
++    int error = tjDecompressToYUVPlanes(decoder, bytes->data, bytes->len, planes,
++                                         w, strides, h, TJFLAG_ACCURATEDCT | TJFLAG_STOPONWARNING);
++    tjDestroy(decoder);
++    if (error) {
++        return false;
++    }
++    for (unsigned j = 0; j < h; j++) {
++        size_t offset = (size_t)j * w / 2;
++        for (unsigned i = 0; i < w / 2; i++) {
++            row[2 * i] = planes[1][offset + i];
++            row[2 * i + 1] = planes[2][offset + i];
++        }
++        cpu_physical_memory_write(ya + j * stride, y + (size_t)j * w, w);
++        cpu_physical_memory_write(ca + j * stride, row, w);
++    }
++    fprintf(stderr, "Z30_JPEG_PIXELS source=%08x bytes=%u y=%08x cbcr=%08x size=%ux%u stride=%u\n",
++            src, bytes->len, ya, ca, w, h, stride);
++    return true;
++}
++#endif
++
++/* C1.20 registers its JPEG handler at IRQ 105. Report source geometry
++ * and sampling before accepting destination size and stride from its ISR. */
++static bool z30_jpeg_header(Z30LabState *s)
++{
++    uint32_t src = s->jpeg_setup_regs[0x440 / 4];
++    uint8_t data[4096];
++
++    if (!z30_display_ram_range(src, sizeof(data)) ||
++        s->jpeg_setup_regs[0x000 / 4] != 0x39) {
++        return false;
++    }
++    cpu_physical_memory_read(src, data, sizeof(data));
++    if (data[0] != 0xff || data[1] != 0xd8) {
++        return false;
++    }
++    for (unsigned i = 2; i + 4 <= sizeof(data);) {
++        unsigned marker = data[i + 1];
++        unsigned length = lduw_be_p(data + i + 2);
++        if (data[i] != 0xff || length < 2 || length > sizeof(data) - i - 2) {
++            return false;
++        }
++        if (marker == 0xc0) {
++            if (length != 17 || data[i + 4] != 8 || data[i + 9] != 3 ||
++                data[i + 10] != 1 || data[i + 13] != 2 || data[i + 16] != 3 ||
++                data[i + 14] != 0x11 || data[i + 17] != 0x11) {
++                return false;
++            }
++            unsigned sampling = data[i + 11];
++            unsigned h = lduw_be_p(data + i + 5);
++            unsigned w = lduw_be_p(data + i + 7);
++            if (!w || !h || (sampling != 0x21 && sampling != 0x22)) {
++                return false;
++            }
++            s->jpeg_setup_regs[0] = 0x38 | (sampling == 0x21 ? 1 : 2);
++            s->jpeg_setup_regs[0x01c / 4] = w;
++            s->jpeg_setup_regs[0x018 / 4] = h;
++            s->jpeg_setup_regs[0x480 / 4] = (1U << 27) | (1U << 25);
++            s->jpeg_setup_regs[0x02c / 4] = 8;
++            fprintf(stderr, "Z30_JPEG_HEADER source=%08x size=%ux%u sampling=%02x irq=105\n",
++                    src, w, h, sampling);
++            qemu_set_irq(qdev_get_gpio_in(DEVICE(s->priv), 105 - 32), 1);
++            return true;
++        }
++        if (marker == 0xda || marker == 0xd9) {
++            return false;
++        }
++        i += 2 + length;
++    }
++    return false;
++}
++
 +static bool z30_jpeg_setup_access(Z30LabState *s, hwaddr addr, unsigned size,
 +                                  bool write, uint64_t *value)
 +{
@@ -23,12 +194,50 @@
 +    }
 +    unsigned off = addr - 0x24072000;
 +    uint32_t *reg = &s->jpeg_setup_regs[off / 4];
-+    if (off == 0x004) {
++    if (s->jpeg_header_test && off == 4 && write && *value == 1) {
++        return z30_jpeg_header(s);
++    }
++    if (s->jpeg_header_test && off == 0x480) {
++        if (write) {
++            *reg &= ~(uint32_t)*value;
++            if (!*reg) {
++                qemu_set_irq(qdev_get_gpio_in(DEVICE(s->priv), 105 - 32), 0);
++            }
++        } else {
++            *value = *reg;
++        }
++    } else if (s->jpeg_transfer_rows_test && !write && off == 0x470) {
++        /* Report the number of transferred rows. The register unit is a test assumption. */
++        *value = s->jpeg_setup_regs[0x41c / 4];
++    } else if (s->jpeg_header_test && !write &&
++               (off == 0 || off == 0x018 || off == 0x01c || off == 0x03c || off == 0x038 ||
++                off == 0x02c || off == 0x484)) {
++        *value = *reg;
++    } else if (s->jpeg_header_test && write && off == 0x02c) {
++#ifdef Z30_JPEG_PIXELS
++        bool header_ack = (*reg & 8) && *value == 0xfffffff7;
++#endif
++        *reg &= (uint32_t)*value;
++#ifdef Z30_JPEG_PIXELS
++        if (s->jpeg_pixel_test && header_ack && s->jpeg_setup_regs[0x410 / 4]) {
++            if (!z30_jpeg_pixels(s)) {
++                return false;
++            }
++            s->jpeg_setup_regs[0x480 / 4] = 0x0800c000;
++            *reg = 0x80000000U;
++            qemu_set_irq(qdev_get_gpio_in(DEVICE(s->priv), 105 - 32), 1);
++        }
++#endif
++    } else if (s->jpeg_header_test && write &&
++               (off == 0x410 || off == 0x414 || (off >= 0x418 && off <= 0x428))) {
++        *reg = *value;
++    } else if (off == 0x004) {
 +        if (write && *value != 0x80000000U) {
 +            return false;
 +        }
 +        if (write) {
 +            s->jpeg_reset_busy = true;
++            s->jpeg_setup_regs[0x410 / 4] = 0;
 +        } else {
 +            *value = 0;
 +        }
@@ -62,7 +271,7 @@
      if (z30_exmcu_access(s, addr, size, false, &fill_value)) { return fill_value; }
      if (z30_capture_control_access(s, addr, size, false, &fill_value)) { return fill_value; }
      if (z30_capture_irq_access(s, addr, size, false, &fill_value)) { return fill_value; }
-@@ -3242,6 +3288,7 @@
+@@ -3242,6 +3487,7 @@
  static void z30_unknown_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
  {
      Z30LabState *s = opaque;
@@ -70,11 +279,87 @@
      if (z30_capture_control_access(s, addr, size, true, &value)) { return; }
      if (z30_exmcu_access(s, addr, size, true, &value)) { return; }
      if (z30_capture_irq_access(s, addr, size, true, &value)) { return; }
-@@ -3476,6 +3523,7 @@
+@@ -3476,6 +3722,16 @@
          s->image_process_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_image_process_tick, s);
          s->image_drain_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_image_drain_tick, s);
          s->mvd_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_mvd_complete, s);
-+        s->jpeg_setup = g_strcmp0(getenv("Z30_JPEG_SETUP_TEST"), "1") == 0;
++        s->jpeg_transfer_rows_test = g_strcmp0(getenv("Z30_JPEG_TRANSFER_ROWS_TEST"), "1") == 0;
++        s->jpeg_pixel_test = s->jpeg_transfer_rows_test || g_strcmp0(getenv("Z30_JPEG_PIXEL_TEST"), "1") == 0;
++#ifndef Z30_JPEG_PIXELS
++        if (s->jpeg_pixel_test) {
++            error_report("Z30_JPEG_PIXEL_TEST requires a build with libturbojpeg");
++            exit(EXIT_FAILURE);
++        }
++#endif
++        s->jpeg_header_test = s->jpeg_pixel_test || g_strcmp0(getenv("Z30_JPEG_HEADER_TEST"), "1") == 0;
++        s->jpeg_setup = s->jpeg_header_test || g_strcmp0(getenv("Z30_JPEG_SETUP_TEST"), "1") == 0;
          s->mvd_complete_test = g_strcmp0(getenv("Z30_MVD_COMPLETE_TEST"), "1") == 0;
          s->channel_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_channel_expire, s);
          fprintf(stderr, "Z30_RECOVERY_HYPOTHESIS absent_flash_12020000_13ffffff=erased_ff; original_payload_unchanged\n");
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -110,3 +110,8 @@
+ hw_common_arch += {'arm': arm_common_ss}
+ arm_ss.add(when: 'CONFIG_NIKON_Z30', if_true: files('nikon-z30.c'))
+ arm_ss.add(when: 'CONFIG_NIKON_Z30_DISPLAY', if_true: files('nikon-z30-display.c'))
++z30_jpeg = dependency('libturbojpeg', required: false)
++if z30_jpeg.found()
++  arm_ss.add(when: 'CONFIG_NIKON_Z30_DISPLAY', if_true: declare_dependency(
++    dependencies: z30_jpeg, compile_args: ['-DZ30_JPEG_PIXELS']))
++endif
+--- a/hw/arm/nikon-z30-gpu.h
++++ b/hw/arm/nikon-z30-gpu.h
+@@ -303,6 +303,11 @@
+     unsigned w = r[0x1a3] & 65535, h = r[0x1a3] >> 16, mode = r[0x184] & 255;
+     unsigned logical_h = h;
+     unsigned tw = r[0x152] >> 16, th = r[0x152] & 65535, fmt = r[0x156] & 65535;
++    /* C1.20 full-range JPEG texture: contiguous Y and interleaved CbCr.
++     * The observed descriptor carries visible extents in both size words. */
++    bool jpeg_texture = r[0x156] == 0x001b000d && r[0x153] == 7 &&
++                        r[0x158] == r[0x152] && r[0x15a] > r[0x155] &&
++                        (uint64_t)r[0x15a] - r[0x155] == (uint64_t)tw * th;
+     unsigned dfmt = r[0x1a2] & 0xffffff, bpp = !dfmt ? 4 : dfmt == 0x105 ? 1 : 2;
+     /* 10486808: (enum << 28) >> 12 packs OpenVG2000+n into1a0[19:16].
+      * 10486236 explicitly selects SRC for clear, including alpha=0. */
+@@ -320,7 +325,7 @@
+      * geometry at682 instead left six zero Y/UV rows (decoded as green). */
+     unsigned y_bias = logical_h-h;
+     uint64_t bytes = (uint64_t)w*h*bpp, second_bytes = (uint64_t)w*h/((dfmt == 0x107 && alpha4) ? 2 : 1);
+-    uint64_t texbytes = (uint64_t)tw*th*(fmt == 0x18 || fmt == 0x105 ? 1 : fmt == 0x106 || fmt == 0x107 ? 2 : 4);
++    uint64_t texbytes = (uint64_t)tw*th*(jpeg_texture || fmt == 0x18 || fmt == 0x105 ? 1 : fmt == 0x106 || fmt == 0x107 ? 2 : 4);
+     g_autofree uint8_t *dst = NULL, *dst2 = NULL, *tex = NULL, *tex2 = NULL;
+     g_autofree uint8_t *pair_rgba = NULL, *pair_dirty = NULL;
+     if (!p || !p->valid || (dfmt && dfmt != 0x105 && dfmt != 0x106 && dfmt != 0x107) ||
+@@ -331,9 +336,9 @@
+     double matrix[9];
+     if (mode != 8) {
+         if (!tw || !th || tw > 4096 || th > 4096 ||
+-            (fmt != 0 && fmt != 0x100 && fmt != 0x18 && fmt != 0x105 && fmt != 0x106 && fmt != 0x107) ||
++            (!jpeg_texture && fmt != 0 && fmt != 0x100 && fmt != 0x18 && fmt != 0x105 && fmt != 0x106 && fmt != 0x107) ||
+             !z30_gpu_range(r[0x155], texbytes, false)) { return false; }
+-        if (fmt == 0x105 || fmt == 0x107) {
++        if (jpeg_texture || fmt == 0x105 || fmt == 0x107) {
+             if ((tw & 1) || !z30_gpu_range(r[0x15a], (uint64_t)tw*th, false)) { return false; }
+             tex2 = g_malloc((size_t)tw*th); cpu_physical_memory_read(r[0x15a], tex2, (size_t)tw*th);
+         }
+@@ -406,7 +411,19 @@
+                 int tx = floor(CLAMP(u*tw, 0, tw-1)), ty = floor(CLAMP(v*th, 0, th-1));
++                if (jpeg_texture) {
++                    ty = th - 1 - ty;
++                }
+                 unsigned index = ty*tw+tx;
+                 uint8_t sample[4];
+-                z30_gpu_pixel_read(tex, tex2, fmt, false, index, sample);
++                if (jpeg_texture) {
++                    int luma = tex[index], cb = tex2[index & ~1U] - 128;
++                    int cr = tex2[index | 1U] - 128;
++                    sample[0] = CLAMP(luma + ((359 * cr + 128) >> 8), 0, 255);
++                    sample[1] = CLAMP(luma - ((88 * cb + 183 * cr + 128) >> 8), 0, 255);
++                    sample[2] = CLAMP(luma + ((454 * cb + 128) >> 8), 0, 255);
++                    sample[3] = 255;
++                } else {
++                    z30_gpu_pixel_read(tex, tex2, fmt, false, index, sample);
++                }
+                 for (int c = 0; c < 4; c++) {
+                     src[c] = sample[c];
+                     if (mode == 14) { src[c] *= color[c]/255; }
