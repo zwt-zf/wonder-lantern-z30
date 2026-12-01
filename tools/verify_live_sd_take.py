@@ -30,6 +30,7 @@ def simulate(args):
     # The preference store is provided by the SD branch, whose menu layout is different.
     sys.path.insert(0, str(args.sd_checkout.resolve()/'tools'))
     from verify_sound_settings import Fixture
+    from live_settings_menu import LiveSettingsMenu
     sys.path.insert(0, str(args.sd_checkout.resolve()/'tests'))
     from test_card_loader import Camera, POOL
     stock = extract_eg(args.stock.read_bytes())
@@ -79,19 +80,14 @@ def simulate(args):
             if address in (0x10199d78,0x10219876):
                 cpu.mem_write(arg,struct.pack('<I',1 if address==0x10199d78 else 2))
             guest.ret(0)
-        for address in (0x10199d78,0x10219876,0x10199cd6,guest.f['page_return']&~1):
+        for address in (0x10199d78,0x10219876,0x10199cd6):
             guest.u.hook_add(UC_HOOK_CODE,register,begin=address,end=address)
         guest.seed(w.MOVIE_FILE_TYPE)
         Context.set(guest,w.MOVIE_FILE_TYPE,w.MP4)
-        guest.state = guest.call(guest.f['ensure'])
-        if guest.state!=guest.alloc:
-            raise ValueError('Menu failed to initialize')
+        Context.set(guest,ready_banner.LANGUAGE_KEY,ready_banner.SIMPLIFIED)
+        guest.settings = LiveSettingsMenu(guest,report)
+        guest.settings.open()
         return guest
-
-    def choose(guest,row):
-        page = guest.state+report['features']['menu_framework']['page_offsets'][str(live.PAGE_INDEX)]
-        guest.u.mem_write(page+22,struct.pack('<HH',row,0))
-        guest.call(guest.f['bitrate_action'],(page,))
 
     g = fresh_menu({r'A:\Z30\WL.PATCH':blob})
     u = g.u
@@ -160,10 +156,14 @@ def simulate(args):
         up = scan_body_key(g,0,0,0,live.REC)
         return down[3],up[4]
     selected = live_preferences.FORMATS.index(args.format)
-    choose(g,selected+1)
+    g.settings.choose(selected+1,0x256,recording=False,selected=0)
     if red() != (live.REC,live.REC) or posts:
         raise ValueError('Choosing a format changed the stock red button')
-    choose(g,0)
+    g.settings.choose(0,0x27e,recording=False,selected=selected)
+    g.settings.choose(0,0x256,recording=True,selected=selected)
+    if red() != (live.REC,live.REC) or posts:
+        raise ValueError('Switching back to the stock button posted a recording')
+    g.settings.choose(0,0x27e,recording=False,selected=selected)
     def request_capture():
         if red() != (0,0) or posts != [(state+w.TASK,1)]:
             raise ValueError('Live red button failed to post exactly one capture')
@@ -350,7 +350,7 @@ def simulate(args):
     if (cold.word(offset+w.ARM),cold.word(offset+live.FORMAT),cold.word(offset+live.TAKE))!=(2,selected,0):
         raise ValueError('Fresh startup did not recover menu settings with an empty take history')
     next_format = (selected+1)%len(live_preferences.FORMATS)
-    choose(cold,next_format+1)
+    cold.settings.choose(next_format+1,0x256,recording=True,selected=selected)
     if cold.word(offset+live.COMMITTED)!=256+next_format or cold.opened:
         raise ValueError('Could not change the next shooting format after restart')
     for h in cold.file_hooks:
@@ -375,7 +375,8 @@ def simulate(args):
                 stop_polls=stop_polls,retried_rejected_start=args.timing!='normal',events=media.events,
                 registered_task=hex(handler),mode_transitions=modes,elapsed_ms=media.elapsed_ms,
                 cover_frame=index,decoded=streams,files=names,second_take=second,playback_button=controls,
-                cover_edit=selection,restart=reopened,resident_loads=boots)
+                cover_edit=selection,restart=reopened,resident_loads=boots,
+                settings_choices=g.settings.choices,restart_choices=cold.settings.choices)
 
 
 if __name__ == '__main__':
