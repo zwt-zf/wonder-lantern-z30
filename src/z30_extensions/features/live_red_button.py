@@ -131,8 +131,9 @@ def worker_edits(plan, fn, body_contacts):
             release_contact:movs r0,#0;bl contact;"""
         contact_routine = f"""contact:push {{r5,r6,r7,lr}};mov r7,r0;
             lsrs r7,#24;strb r7,[r4,#36];dmb ish;movs r0,#1;{call(0x101e38fc)}
-            movs r5,#25;contact_wait:ldrb r0,[r4,#37];cmp r0,r7;beq contact_seen;
-            movs r0,#4;{call(w.SLEEP)}subs r5,#1;bne contact_wait;
+            movs r5,#25;b check_contact;
+            contact_wait:movs r0,#4;{call(w.SLEEP)}subs r5,#1;
+            check_contact:ldrb r0,[r4,#37];cmp r0,r7;beq contact_seen;cmp r5,#0;bne contact_wait;
             movs r0,#0;pop {{r5,r6,r7,pc}};
             contact_seen:movs r0,#1;pop {{r5,r6,r7,pc}};"""
         # The recorder can signal completion, then hand the slot to another
@@ -187,8 +188,8 @@ def worker_edits(plan, fn, body_contacts):
         ldr r0,[r4,#{w.END}];cmp r0,#0;bne restore;
         movs r0,#0x45;{call(w.SLOT)}{constant('r1',fn['live_end']|1)}cmp r0,r1;bne uncertain;
         {close_window}{call(w.STOP_MOVIE)}cmp r0,#0;bne uncertain;{stopped}movw r6,#500;
-        wait_stop:ldr r0,[r4,#{w.END}];cmp r0,#0;bne restore;
-        movs r0,#20;{call(w.SLEEP)}subs r6,#1;bne wait_stop;
+        b check_stop;wait_stop:movs r0,#20;{call(w.SLEEP)}subs r6,#1;
+        check_stop:ldr r0,[r4,#{w.END}];cmp r0,#0;bne restore;cmp r6,#0;bne wait_stop;
         uncertain:movs r0,#2;str r0,[r4,#{w.READY}];b idle;
         restore:{released}movs r5,#3;{stage_store}movs r0,#1;bl select_mode;{call(0x10351876)}
         cmp r0,#0;bne uncertain;

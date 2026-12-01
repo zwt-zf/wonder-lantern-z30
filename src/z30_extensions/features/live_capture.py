@@ -167,6 +167,7 @@ def prepare(plan, f, resources, allocation_size, red_button=False):
             bic r3,r1,r2;ldr r7,[r6,#{BUTTON_HELD}];cmp r7,#0;bne owned;
             tst r3,#{REC};beq passthrough;
             ldr r0,[r6,#{worker.ARM}];cmp r0,#2;bne passthrough;
+            ldr r0,[r6,#{worker.READY}];cmp r0,#1;bne passthrough;
             {constant('r0',VIEW_KIND)}ldrb r0,[r0];cmp r0,#0;bne passthrough;
             {constant('r0',UI_SERVICE_PHASE)}ldrb r0,[r0];subs r0,#1;cmp r0,#1;bhi passthrough;
             {''.join(constant('r0',p)+'ldr r0,[r0];cmp r0,#0;bne passthrough;' for p in OVERLAY_BUSY)}
@@ -294,7 +295,7 @@ def finish(plan, f, extension, identifiers):
         live = plan.features['live_capture_trial']
         live.pop('repeat_row')
         live.pop('one_shot_consumed_on')
-        live.update(version=31, red_button=True, menu_rows=['Red button','Android','iPhone','Both'],
+        live.update(version=32, red_button=True, menu_rows=['Red button','Android','iPhone','Both'],
                     button_roles=['Show/hide icons','Record Live photo'], button_role_offset=BUTTON_ROLE,
                     persistent_link=True, edited_cover_link=True, link_gui_buffer_offset=LINK_GUI_BUFFER,
                     cover_cancel_inputs=['playback button','shutter half-press'],

@@ -152,6 +152,9 @@ class LiveCardTests(unittest.TestCase):
         gesture(False)
         put(live.worker.ARM,2)
         gesture(True)
+        put(live.worker.READY,2)
+        gesture(False)
+        put(live.worker.READY,1)
         for input_address, value in ((selector, 1), (remote, 1), (live.worker.SLOT, 0x10060001)):
             with self.subTest(input_address=hex(input_address)):
                 inputs[input_address] = value
