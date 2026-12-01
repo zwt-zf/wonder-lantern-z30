@@ -347,7 +347,7 @@ int live_movie(int src,int dst,B *scratch,const struct marker *marker) {
 }
 
 struct tiff { struct io *io; U base, size; int little; };
-struct ifd { U start,count,next,non_replaced; };
+struct ifd { U start,count,next,non_replaced,note_offset,note_size; };
 
 static U integer(const B *p,U width,int little) {
     U n=0;
@@ -358,7 +358,7 @@ static void store(B *p,U width,U n,int little) {
     for (U i=0;i<width;i++) { p[little?i:width-1-i]=(B)n; n>>=8; }
 }
 static int table(struct tiff *t,U pos,int main,struct ifd *out,U *exif) {
-    *out=(struct ifd){0,0,0,0};
+    *out=(struct ifd){0};
     if (!pos) return !main;
     if (pos<8 || pos>t->size || t->size-pos<6 || !load(t->io,t->base+pos,2)) return 0;
     U count=integer(t->io->buf,2,t->little);
@@ -374,7 +374,12 @@ static int table(struct tiff *t,U pos,int main,struct ifd *out,U *exif) {
         if (main && tag==0x8769) {
             if (integer(p+2,2,t->little)!=4 || integer(p+4,4,t->little)!=1) return 0;
             *exif=integer(p+8,4,t->little);
-        } else if (tag!=(main?0x10fu:0x927cu)) out->non_replaced++;
+        } else if (!main && tag==0x927c) {
+            if (integer(p+2,2,t->little)==7) {
+                out->note_size=integer(p+4,4,t->little);
+                out->note_offset=integer(p+8,4,t->little);
+            }
+        } else if (!(main && tag==0x10f)) out->non_replaced++;
     }
     if (!load(t->io,t->base+out->start+count*12,4)) return 0;
     out->next=integer(t->io->buf,4,t->little);
@@ -416,18 +421,37 @@ static int rewrite_exif(struct io *io,U pos,U length,const struct marker *marker
     U exif=0, first=integer(io->buf+4,4,t.little);
     if (!table(&t,first,1,&primary,&exif) || !table(&t,exif,0,&details,&exif)) return 0;
     first=(t.size+1)&~1u;
-    U second=first+6+12*(primary.non_replaced+2);
-    U make=second+6+12*(details.non_replaced+1), note=make+6;
-    U size=note+sizeof maker_note+8;
-    if (size>65535 || !load(io,pos,18)) return 0;
+    U main_size=6+12*(primary.non_replaced+2), detail_size=6+12*(details.non_replaced+1);
+    U growth=main_size+detail_size+6+sizeof maker_note;
+    int reuse=(first+growth+8>65535);
+    if (reuse) {
+        /* Factory files may fill APP1. The Nikon note is being replaced,
+         * so its own storage can hold the new directories and pair ID.
+         * Leave all other offsets (including MPF images) intact. */
+        first=details.note_offset;
+        if (first<8 || (first&1) || first>t.size || details.note_size>t.size-first ||
+            growth>details.note_size || !load(io,t.base+first,7) ||
+            number(io->buf)!=FOUR('N','i','k','o') || io->buf[4]!='n' ||
+            io->buf[5]!=0 || io->buf[6]!=2) return 0;
+        const struct ifd *dirs[]={&primary,&details};
+        for (U i=0;i<2;i++) {
+            const struct ifd *d=dirs[i];
+            if ((first<d->start+12*d->count+4 && first+growth>d->start-2) ||
+                (d->next>=first && d->next<first+growth)) return 0;
+        }
+    }
+    U second=first+main_size, make=second+detail_size, note=make+6;
+    U size=reuse?length-2:first+growth+8;
+    if (!load(io,pos,18)) return 0;
     store(io->buf+2,2,size,0); store(io->buf+14,4,first,t.little);
-    if (!emit(io,18) || !copy_range(io,pos+18,length-18)) return 0;
+    if (!emit(io,18) || !copy_range(io,pos+18,reuse?first-8:length-18)) return 0;
     io->buf[0]=0;
-    if ((t.size&1) && !emit(io,1)) return 0;
+    if (!reuse && (t.size&1) && !emit(io,1)) return 0;
     if (!new_table(&t,&primary,1,make,note,second) || !new_table(&t,&details,0,make,note,second)) return 0;
     if (!render(io,(const B *)"Apple",6) || !emit(io,6) || !render(io,maker_note,sizeof maker_note)) return 0;
     for (U i=0;i<36;i++) io->buf[NOTE_ID+i]=marker->id[i];
-    return emit(io,sizeof maker_note);
+    if (!emit(io,sizeof maker_note)) return 0;
+    return !reuse || copy_range(io,t.base+first+growth,t.size-first-growth);
 }
 
 __attribute__((section(".cover")))

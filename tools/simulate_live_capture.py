@@ -38,6 +38,8 @@ def camera_jpeg(image):
         thumbnail.save(preview, format='JPEG', quality=85)
     thumbnail_bytes = preview.getvalue()
     primary = TiffImagePlugin.ImageFileDirectory_v2()
+    primary[271], primary[272] = 'NIKON CORPORATION', 'NIKON Z 30'
+    primary[305], primary[306] = 'Ver.01.20', '2026:01:01 00:00:00'
     primary[274], primary[34665] = 1, 0  # orientation, Exif directory offset
     primary[34665] = 8 + len(primary.tobytes())
     details = TiffImagePlugin.ImageFileDirectory_v2(group=34665)
@@ -53,8 +55,9 @@ def camera_jpeg(image):
     thumb_dir = TiffImagePlugin.ImageFileDirectory_v2()
     thumb_dir[259], thumb_dir[513], thumb_dir[514] = 6, 0, len(thumbnail_bytes)
     thumb_dir[513] = thumb_offset + len(thumb_dir.tobytes())
-    # IFD0 has only inline fields, so its final four bytes link to IFD1.
-    directories = primary.tobytes()[:-4] + struct.pack('<I', thumb_offset) + fields + thumb_dir.tobytes()
+    root = bytearray(primary.tobytes(offset=8))
+    struct.pack_into('<I', root, 2 + 12 * len(primary), thumb_offset)
+    directories = root + fields + thumb_dir.tobytes()
     exif = b'Exif\0\0II' + struct.pack('<HI', 42, 8) + directories + thumbnail_bytes
     data = full.getvalue()
     # In the stock playback test only the word-aligned header length
@@ -66,7 +69,16 @@ def camera_jpeg(image):
     if data[tables:tables + 2] != b'\xff\xdb':
         raise ValueError('Expected coding tables after the JPEG application segments')
     exif += bytes(-(tables - 2 + 4 + len(exif)) % 4)
-    return data[:2] + b'\xff\xe1' + struct.pack('>H', len(exif) + 2) + exif + data[2:]
+    # Reserve the same writable XMP packet space as the stock camera JPEG.
+    packet = (b'http://ns.adobe.com/xap/1.0/\0'
+              b'<?xpacket begin="\xef\xbb\xbf" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+              b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF '
+              b'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+              b'<rdf:Description rdf:about=""/></rdf:RDF></x:xmpmeta>')
+    end = b'<?xpacket end="w"?>'
+    xmp = packet.ljust(33792 - 4 - len(end)) + end
+    return (data[:2] + b'\xff\xe1' + struct.pack('>H', len(exif) + 2) + exif
+            + b'\xff\xe1' + struct.pack('>H', len(xmp) + 2) + xmp + data[2:])
 
 
 def read_live_build(path, stock):

@@ -58,6 +58,16 @@ def export_pair(stock,image,report,photo,clip,directory,timestamp,frame_index,*,
 
 
 
+def check_cover_metadata(source, output, identifier):
+    with Image.open(output) as result, Image.open(source) as original:
+        tags=result.getexif()
+        details=tags.get_ifd(34665)
+        if (tags[271]!='Apple' or tags[272]!='NIKON Z 30' or tags[274]!=6 or
+                details[36867]!='2026:11:28 12:01:02' or identifier not in details[37500] or
+                original.tobytes()!=result.tobytes()):
+            raise ValueError('Apple cover changed the selected image or lost source metadata')
+
+
 def verify_apple_writers(stock,image,report):
     ident=b'E92C24E7-9796-46C3-A828-876A0B7F71DA'
     writer=PairWriter(stock,image,report,0,ident)
@@ -75,14 +85,33 @@ def verify_apple_writers(stock,image,report):
         writer.read_limit, writer.write_limit = 19,13
         if not writer.write('live_cover',src,out):
             raise ValueError('Native cover failed on TIFF metadata')
-        with Image.open(out) as result, Image.open(src) as original:
-            tags=result.getexif()
-            details=tags.get_ifd(34665)
-            if (tags[271]!='Apple' or tags[272]!='NIKON Z 30' or tags[274]!=6 or
-                    details[36867]!='2026:11:28 12:01:02' or ident not in details[37500] or
-                    original.tobytes()!=result.tobytes()):
-                raise ValueError('Apple cover changed the selected image or lost source metadata')
+        check_cover_metadata(src,out,ident)
         checks.append(f'preserved {"little" if order=="<" else "big"}-endian camera EXIF and pixels')
+        # Reserve almost the entire legal APP1 length, as on a factory Z30.
+        # Include no original camera data in the regression fixture.
+        note=b'Nikon\0\x02'+bytes(2048)
+        meta[34665]={37500:note,36867:'2026:11:28 12:01:02'}
+        buf=io.BytesIO()
+        Image.new('RGB',(13,9),'red').save(buf,format='JPEG',exif=meta)
+        # Pillow can label opaque bytes as TIFF BYTE. Nikon writes UNDEFINED.
+        jpeg=buf.getvalue().replace(struct.pack(order+'HHI',37500,1,len(note)),
+                                    struct.pack(order+'HHI',37500,7,len(note)),1)
+        app=jpeg.index(b'\xff\xe1')
+        end=app+2+int.from_bytes(jpeg[app+2:app+4],'big')
+        pad=65536-(end-app)
+        full=jpeg[:app+2]+b'\xff\xfe'+jpeg[app+4:end]+bytes(pad)+jpeg[end:]
+        writer.read_limit=writer.write_limit=4096
+        out=io.BytesIO()
+        if not writer.write('live_cover',io.BytesIO(full),out):
+            raise ValueError('Native cover rejected a factory-sized EXIF segment')
+        actual=out.getvalue()
+        if len(actual)!=len(full) or actual[app+65536:]!=full[app+65536:]:
+            raise ValueError('Large-EXIF cover shifted the image data')
+        check_cover_metadata(io.BytesIO(full),out,ident)
+        checks.append(f'preserved factory-sized APP1 ({order}), pixels and pairing ID')
+        foreign=full.replace(note,b'Other'+note[5:],1)
+        if writer.write('live_cover',io.BytesIO(foreign),io.BytesIO()):
+            raise ValueError('Full EXIF with an unknown maker note was reused')
     for entry,input_bytes in (('live_cover',b'incomplete JPEG'),('live_movie',b'incomplete MP4')):
         if writer.write(entry,io.BytesIO(input_bytes),io.BytesIO()):
             raise ValueError(f'Accepted truncated input {entry}')
