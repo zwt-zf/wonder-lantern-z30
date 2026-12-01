@@ -1,10 +1,12 @@
 --- a/hw/arm/nikon-z30-display.c
 +++ b/hw/arm/nikon-z30-display.c
-@@ -77,6 +77,15 @@
+@@ -77,6 +77,17 @@
      bool recovery_profile;
      bool jpeg_setup;
  #ifdef Z30_AVC_PIXELS
 +    QEMUTimer *avc_picture_timer;
++    bool avc_start_requested;
++    int64_t avc_picture_period;
 +    unsigned avc_ready_count;
 +    unsigned avc_delivered_count;
 +    uint32_t avc_irq_mask;
@@ -16,7 +18,7 @@
      bool avc_output_test;
      bool avc_output_armed;
      uint32_t avc_pictures[13];
-@@ -2309,6 +2318,54 @@
+@@ -2309,6 +2320,57 @@
      return true;
  }
 
@@ -26,10 +28,12 @@
 +static void z30_avc_notify(void *opaque)
 +{
 +    Z30LabState *s = opaque;
-+    if (s->avc_delivered_count >= s->avc_ready_count || !(s->avc_irq_mask & 0x800) ||
++    if (!s->avc_start_requested || s->avc_delivered_count >= s->avc_ready_count ||
++        !(s->avc_irq_mask & 0x800) ||
 +        s->avc_irq_status || s->avc_release_pending) {
 +        return;
 +    }
++    s->avc_start_requested = false;
 +    s->avc_irq_status = 0x800;
 +    fprintf(stderr, "Z30_AVC_READY slot=%u\n", s->avc_delivered_count);
 +    s->avc_surface_read = false;
@@ -38,8 +42,9 @@
 +
 +static void z30_avc_schedule_ready(Z30LabState *s)
 +{
-+    if (s->avc_delivered_count < s->avc_ready_count) {
-+        timer_mod(s->avc_picture_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
++    if (s->avc_start_requested && s->avc_delivered_count < s->avc_ready_count &&
++        !s->avc_irq_status && !s->avc_release_pending) {
++        timer_mod(s->avc_picture_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->avc_picture_period);
 +    }
 +}
 +
@@ -71,18 +76,22 @@
  /* Process the first contiguous DMA submission after the native start.
   * Do not flush an incomplete access unit or delayed pictures. Stop at
   * the registered surface count so pending pictures cannot be overwritten. */
-@@ -2380,6 +2437,10 @@
+@@ -2380,6 +2442,14 @@
  finish:
      if (slot) {
          s->avc_output_armed = false;
 +        if (s->avc_notify_test) {
++            if (context->framerate.num > 0 && context->framerate.den > 0) {
++                s->avc_picture_period = av_rescale(context->framerate.den, 1000000000, context->framerate.num);
++            }
++            fprintf(stderr,"Z30_AVC_PERIOD ns=%" PRId64 " rate=%d/%d\n",s->avc_picture_period,context->framerate.num,context->framerate.den);
 +            s->avc_ready_count = slot;
 +            z30_avc_schedule_ready(s);
 +        }
      }
      av_packet_free(&packet);
      av_frame_free(&frame);
-@@ -3521,7 +3582,29 @@
+@@ -3521,7 +3591,31 @@
  #ifdef Z30_AVC_PIXELS
      if (s->avc_output_test) {
          switch (addr) {
@@ -102,6 +111,8 @@
 +            if (s->avc_notify_test) {
 +                timer_del(s->avc_picture_timer);
 +                s->avc_ready_count = 0;
++                s->avc_start_requested = false;
++                s->avc_picture_period = 1000000;
 +                s->avc_retried_slot = false;
 +                s->avc_surface_read = false;
 +                s->avc_delivered_count = 0;
@@ -112,16 +123,20 @@
              s->avc_output_armed = false;
              memset(s->avc_pictures, 0, sizeof(s->avc_pictures));
              s->avc_picture_index = UINT32_MAX;
-@@ -3542,7 +3625,7 @@
+@@ -3542,7 +3636,11 @@
              }
              break;
          case 0x24070454:
 -            s->avc_output_armed = (value == 2);
 +            s->avc_output_armed = (value == 2 && !s->avc_ready_count);
++            if (s->avc_notify_test && value == 2) {
++                s->avc_start_requested = true;
++                z30_avc_schedule_ready(s);
++            }
              break;
          }
      }
-@@ -3593,6 +3676,24 @@
+@@ -3593,6 +3691,24 @@
      Z30LabState *s = opaque;
      int index = z30_early_index(addr);
      uint64_t fill_value = 0;
@@ -146,7 +161,7 @@
      if (s->avc_control_test && size == 4 &&
          (addr == 0x24070490 || addr == 0x24070498 ||
           addr == 0x240704f0 || addr == 0x240704fc)) {
-@@ -4005,6 +4106,11 @@
+@@ -4005,6 +4121,11 @@
          s->mvd_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_mvd_complete, s);
  #ifdef Z30_AVC_PIXELS
          s->avc_output_test = g_strcmp0(getenv("Z30_AVC_OUTPUT_TEST"), "1") == 0;
