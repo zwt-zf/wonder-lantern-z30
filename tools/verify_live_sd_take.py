@@ -38,15 +38,10 @@ def simulate(args):
     base = 0xc2c70000
     _, report = build(stock, 'live-photo', card=True, tail_base=base, resident=resident.symbols,
                       resident_id=resident.identity, build_tag=args.build_tag)
-    g = Fixture(stock, resident.image, report, {}, initialize=False)
-    u = g.u
-    # Keep the firmware's menu/recording workspace separate from the simulated
-    # filesystem, which also allocates its own directory and file descriptors.
-    g.alloc = 0x53000000
-    g.map(g.alloc,0x100000)
-    g.map(base,len(package.tail))
-
     class GuestMemory:
+        def __init__(self,guest):
+            self.guest = guest
+
         def address(self, address):
             if card.BASE <= address-card.DRAM_ALIAS < card.DRAM_END:
                 return address-card.DRAM_ALIAS
@@ -54,13 +49,40 @@ def simulate(args):
 
         def read(self, address, size):
             address = self.address(address)
-            g.map(address, size)
-            return bytes(u.mem_read(address,size))
+            self.guest.map(address, size)
+            return bytes(self.guest.u.mem_read(address,size))
 
         def write(self, address, data):
-            u.mem_write(self.address(address), bytes(data))
+            self.guest.u.mem_write(self.address(address), bytes(data))
 
-    card.load(package, GuestMemory(), base, resident.identity)
+    def fresh_menu(settings):
+        guest = Fixture(stock,resident.image,report,settings,initialize=False)
+        # Keep camera state separate from the simulated filesystem's descriptors.
+        guest.alloc = 0x53000000
+        guest.map(guest.alloc,0x100000)
+        guest.map(base,len(package.tail))
+        card.load(package,GuestMemory(guest),base,resident.identity)
+        def register(cpu,address,*_):
+            arg = cpu.reg_read(UC_ARM_REG_R0)
+            if address in (0x10199d78,0x10219876):
+                cpu.mem_write(arg,struct.pack('<I',1 if address==0x10199d78 else 2))
+            guest.ret(0)
+        for address in (0x10199d78,0x10219876,0x10199cd6,guest.f['page_return']&~1):
+            guest.u.hook_add(UC_HOOK_CODE,register,begin=address,end=address)
+        guest.seed(w.MOVIE_FILE_TYPE)
+        Context.set(guest,w.MOVIE_FILE_TYPE,w.MP4)
+        guest.state = guest.call(guest.f['ensure'])
+        if guest.state!=guest.alloc:
+            raise ValueError('Menu failed to initialize')
+        return guest
+
+    def choose(guest,row):
+        page = guest.state+report['features']['menu_framework']['page_offsets'][str(live.PAGE_INDEX)]
+        guest.u.mem_write(page+22,struct.pack('<HH',row,0))
+        guest.call(guest.f['bitrate_action'],(page,))
+
+    g = fresh_menu({})
+    u = g.u
     args.output.mkdir(parents=True, exist_ok=False)
     media = VirtualCamera(args.output)
     body = {'owner': 0}
@@ -79,8 +101,6 @@ def simulate(args):
     selector = 0
     pending_scan = False
     g.map(0xc1f87bfc,4)
-    g.seed(w.MOVIE_FILE_TYPE)
-    Context.set(g,w.MOVIE_FILE_TYPE,w.MP4)
     g.seed(w.SHUTTER_ROLE)
     Context.set(g,w.SHUTTER_ROLE,0)
     for address in (VIEW_KIND,UI_SERVICE_PHASE,*OVERLAY_BUSY):
@@ -94,11 +114,7 @@ def simulate(args):
         arg = cpu.reg_read(UC_ARM_REG_R0)
         second = cpu.reg_read(UC_ARM_REG_R1)
         value = 0
-        if address == 0x10199d78:
-            put(arg,1)
-        elif address == 0x10219876:
-            put(arg,2)
-        elif address == 0x10199cdc:
+        if address == 0x10199cdc:
             posts.append((arg,second))
         elif address == 0x10351876:
             value = selector
@@ -118,25 +134,19 @@ def simulate(args):
         elif address == 0x101e38fc:
             pending_scan = True
         g.ret(value)
-    native = (0x10199d78,0x10219876,0x10199cd6,0x10199cdc,0x10351876,0x10348b18,0x10594aa8,
-              0x10061034,0x10209b42,0x10199e4e,0x10199e0a,0x101894b0,0x101e38fc,g.f['page_return']&~1)
+    native = (0x10199cdc,0x10351876,0x10348b18,0x10594aa8,0x10061034,0x10209b42,
+              0x10199e4e,0x10199e0a,0x101894b0,0x101e38fc)
     capture_hooks = [hook(addr,service) for addr in native]
-    g.state = g.call(g.f['ensure'])
-    if g.state != g.alloc:
-        raise ValueError('Menu failed to initialize')
     state = g.state+report['features']['live_capture_trial']['state_offset']
-    page = g.state+report['features']['menu_framework']['page_offsets'][str(live.PAGE_INDEX)]
-    def choose(row):
-        u.mem_write(page+22,struct.pack('<HH',row,0))
-        g.call(g.f['bitrate_action'],(page,))
     def red():
         down = scan_body_key(g,0,0,live.REC,0)
         up = scan_body_key(g,0,0,0,live.REC)
         return down[3],up[4]
-    choose(live_preferences.FORMATS.index(args.format)+1)
+    selected = live_preferences.FORMATS.index(args.format)
+    choose(g,selected+1)
     if red() != (live.REC,live.REC) or posts:
         raise ValueError('Choosing a format changed the stock red button')
-    choose(0)
+    choose(g,0)
     if red() != (0,0) or posts != [(state+w.TASK,1)]:
         raise ValueError('Live red button failed to post exactly one capture')
     task,flags = posts.pop()
@@ -200,6 +210,9 @@ def simulate(args):
         extensions = {'both':['.JPG','.MOV','.JPG'],'android':['.JPG'],'iphone':['.MOV','.JPG']}
         if [p.suffix for p in files]!=extensions[args.format] or card_io.files or card_service.pending:
             raise ValueError(f'Automatic export did not finish the selected format: {names}')
+        link = f'A:\\DCIM\\R{PHOTO.key>>5:07X}.WLL'
+        link_path = args.output.joinpath(*PureWindowsPath(link).parts[1:])
+        link_path.write_bytes(card_io.outputs[link].getvalue())
         controls = compare_playback_key(g,Context(stock,stock),state)
         sensor.detach()
         u.mem_write(VIEW_KIND,b'\x03')
@@ -220,9 +233,37 @@ def simulate(args):
         verify_pair(files[-1],files[-2],times[index])
         if match_camera_cover(files[-1],previews)!=index or media_fingerprint(files[-2])!=streams:
             raise ValueError('Published iPhone pair changed the recording or cover')
+    # A new CPU and RAM receive only the saved card preferences and original
+    # media/link. Change the next shooting format before opening the old photo.
+    cold = fresh_menu(dict(g.files))
+    offset = report['features']['live_capture_trial']['state_offset']
+    if (cold.word(offset+w.ARM),cold.word(offset+live.FORMAT),cold.word(offset+live.TAKE))!=(2,selected,0):
+        raise ValueError('Fresh startup did not recover menu settings with an empty take history')
+    next_format = (selected+1)%len(live_preferences.FORMATS)
+    choose(cold,next_format+1)
+    if cold.word(offset+live.COMMITTED)!=256+next_format or cold.opened:
+        raise ValueError('Could not change the next shooting format after restart')
+    for h in cold.file_hooks:
+        cold.u.hook_del(h)
+    cold.u.mem_write(VIEW_KIND,b'\x03')
+    cold_card = PlaybackCard(stock,resident.image,report,[(MOVIE,io.BytesIO(media.movie.read_bytes())),
+                             (PHOTO,io.BytesIO(media.photo.read_bytes()))],cold)
+    try:
+        cold_card.output_fds = (5,6)
+        cold_card.read_limit = cold_card.write_limit = 4096
+        cold_card.transfers = 0
+        cold_card.close_failure = cold_card.failure_at = None
+        cold_service = CoverCardService(cold_card,report,cold.state)
+        reopened = verify_cover_edit(cold_card,cold_service,report,cold.state+offset,media,args.output/'restart',
+                                     args.format,cold=(link,link_path.read_bytes()),existing_menu=cold.state)
+        if cold.word(offset+live.COMMITTED)!=256+next_format:
+            raise ValueError('Editing the old photo overwrote the new shooting preference')
+    finally:
+        cold_card.detach_services()
+    reopened['next_capture_format'] = live_preferences.FORMATS[next_format]
     return dict(package_sha256=hashlib.sha256(blob).hexdigest(),format=args.format,events=media.events,
                 registered_task=hex(handler),mode_transitions=modes,elapsed_ms=media.elapsed_ms,
-                cover_frame=index,decoded=streams,files=names,playback_button=controls,cover_edit=selection)
+                cover_frame=index,decoded=streams,files=names,playback_button=controls,cover_edit=selection,restart=reopened)
 
 
 if __name__ == '__main__':

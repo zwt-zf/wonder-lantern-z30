@@ -320,7 +320,7 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
         guest.u.hook_add(UC_HOOK_CODE,callback,begin=address,end=address)
     def armed():
         return int.from_bytes(guest.u.mem_read(state+worker.ARM,4),'little')
-    start_mode = 0 if cold else 2
+    start_mode = 0 if cold and existing_menu is None else 2
     def open_editor():
         previous = card.scratch
         live = report['features']['live_capture_trial']
@@ -344,7 +344,7 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
                 data[-5]^=1
                 card.paths[item.card_path]=(original[0],io.BytesIO(data))
             open_editor()
-            if preview or armed() or card.files or service.pending:
+            if preview or armed()!=start_mode or card.files or service.pending:
                 raise ValueError(f'Cold edit accepted {fault} or left files open')
             if fault.startswith('replaced'):
                 card.paths[item.card_path]=original
@@ -497,7 +497,7 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
             reopened[key]=path.relative_to(destination).as_posix()
     if cold:
         return dict(selected_frame=index,frames=len(times),complete_audio_and_video=True,
-                    restored_off=True,formats=formats,reopened_cover=reopened,
+                    restored_off=start_mode==0,formats=formats,reopened_cover=reopened,
                     rejected=['missing record','short record','bad checksum','replaced JPEG','replaced MP4'])
     # Exercise the ordinary entry immediately after the edit. The scheduler
     # receives a fresh capture request in this same firmware state.
