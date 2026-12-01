@@ -133,10 +133,10 @@ class FrameSave:
                 hooks.callback(guest.u.hook_del, hook)
             yield released
 
-    def save(self, movie, cover, *, queued=False, **options):
+    def save(self, movie, cover, *, queued=False, activate=None, **options):
         self.prepare(movie, cover, **options)
         if queued:
-            status, state = self.dispatch_save()
+            status, state = self.dispatch_save(activate)
         else:
             status = self.guest.call(0x103e72ce, (0, 1, self.output))
             state = self.guest.u.mem_read(self.output, 1)[0]
@@ -144,7 +144,7 @@ class FrameSave:
                     jobs=self.jobs, decode_ordinals=self.decode_ordinals,
                     record=struct.unpack('<3I', self.guest.u.mem_read(self.record, 12)))
 
-    def dispatch_save(self):
+    def dispatch_save(self, activate=None):
         from live_player_navigation import player_ui_events
         guest = self.guest
         completions = []
@@ -157,7 +157,10 @@ class FrameSave:
             handle = guest.u.hook_add(UC_HOOK_CODE, completion, begin=0x103e501a, end=0x103e501a)
             hooks.callback(guest.u.hook_del, handle)
             wakes, notifications, waits = hooks.enter_context(player_ui_events(guest, (0x103e8bca,), 0x800))
-            guest.call(0x1055ff48)  # UI sends save, waits, matches its completion and clears it
+            if activate is None:
+                guest.call(0x1055ff48)
+            else:
+                activate()
             guest.call(0x103e853c, (0x800,))  # another wake must not replay the command
             event_base, = guest.stock.words(0x1055ff98, 1)
             if (len(completions) != 1 or completions[0][:2] != (0, 1)

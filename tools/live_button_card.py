@@ -289,6 +289,7 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
     preview = []
     returned = []
     page = int(editor['fallback_page'],16)
+    saving_from_menu = False
     def ui_result(value):
         guest.u.reg_write(UC_ARM_REG_R0,value)
         guest.u.reg_write(UC_ARM_REG_PC,guest.u.reg_read(UC_ARM_REG_LR))
@@ -302,7 +303,11 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
         preview.append(int.from_bytes(guest.u.mem_read(address,length),'little'))
         ui_result(0)
     def return_to_menu(cpu,*_):
-        returned.append((cpu.reg_read(UC_ARM_REG_R0),cpu.reg_read(UC_ARM_REG_R1)))
+        nonlocal page
+        family, number = cpu.reg_read(UC_ARM_REG_R0), cpu.reg_read(UC_ARM_REG_R1)
+        returned.append((family, number))
+        if saving_from_menu and family == 3:
+            page = FULL_SCREEN + 44 * (number - 1)
         ui_result(1)
     guest.u.mem_write(int(editor['busy_callback_slot'],16),bytes(4))
     for address,callback in ((0x10465990,select),(0x1051d0d4,refresh),
@@ -425,7 +430,8 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
                 denied['decode_ordinals'] or bytes(guest.u.mem_read(player.record,12)) != before or armed()!=3):
             raise ValueError('Inactive player changed the cover or left the edit')
         playback_route['inactive_player_refused_save'] = True
-    def save_checked(cover,index):
+    def save_checked(cover,index, *, delayed_write=False):
+        nonlocal page, saving_from_menu
         card.add_items([(cover,io.BytesIO())])
         jpeg = io.BytesIO()
         def decode(ordinal):
@@ -436,15 +442,48 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
             from live_player_navigation import select_cover_frame
             steps = playback_route.setdefault('frame_steps', [])
             steps.append(select_cover_frame(player, preview[-1], times, index, visit_end=not steps))
-        job = player.save(MOVIE.key,cover.key,ordinal=index+1,next_ordinal=len(times),decode_frame=decode,
-                          queued=existing_menu is not None, use_player_position=existing_menu is not None)
+        activate = None
+        if existing_menu is not None:
+            from live_cover_confirmation import confirm_cover, verify_return_guards
+            save_action = int(editor.get('saved_cover_action','0x10520ba3'),16)
+            page = FULL_SCREEN + 44 * 22
+            original_page_count = len(returned)
+            original_previews = len(preview)
+            if 'saved_cover_action' in editor and 'return_guards' not in playback_route:
+                playback_route['return_guards'] = verify_return_guards(guest, state, save_action, MOVIE.key, cover)
+                if len(preview) != original_previews or len(returned) != original_page_count:
+                    raise ValueError('A rejected cover return changed the displayed page')
+            def activate():
+                def card_task():
+                    if not delayed_write:
+                        service.write_cover(cover.card_path,jpeg.getvalue())
+                confirm_cover(guest, MOVIE.key, save_action, lambda:page, card_task)
+        saving_from_menu = activate is not None
+        try:
+            job = player.save(MOVIE.key,cover.key,ordinal=index+1,next_ordinal=len(times),decode_frame=decode,
+                              queued=existing_menu is not None, use_player_position=existing_menu is not None,
+                              activate=activate)
+        finally:
+            saving_from_menu = False
         if existing_menu is not None:
             if job['player_state'] != 3 or len(job['jobs']) != 1 or job['decode_ordinals'] != [index+1]:
                 raise ValueError('Queued player command did not save the selected frame exactly once')
             playback_route.setdefault('queued_save_ordinals', []).append(index+1)
+            picked = guest.call(0x10465984,(selected,))
+            new_preview = preview[original_previews:]
+            show_cover = 'saved_cover_action' in editor and not delayed_write
+            if (returned[original_page_count:] != [(3,57),(3,23)] or
+                    picked != (cover.key if show_cover else MOVIE.key) or
+                    new_preview != ([cover.key] if show_cover else [])):
+                raise ValueError(f'Incorrect selection after closing Edit video: {picked:#x}, {new_preview}')
+            playback_route.setdefault('save_return', []).append(dict(selected=picked, refresh=new_preview,
+                                                                     delayed_write=delayed_write))
         if job['status'] or job['record'][1:]!=(cover.key,MOVIE.key) or armed()!=start_mode:
             raise ValueError(f'Cover save failed to restore red-button shooting: {job}, {armed()}')
-        service.write_cover(cover.card_path,jpeg.getvalue())
+        if activate is None or delayed_write:
+            service.write_cover(cover.card_path,jpeg.getvalue())
+            if delayed_write and (guest.call(0x10465984,(selected,)) != MOVIE.key or len(preview) != original_previews):
+                raise ValueError('Late card completion moved playback after the menu returned')
         names = [e[2] for e in card.card_events if e[0]=='rename']
         expected_exts={'android':['.JPG'],'iphone':['.MOV','.JPG'],'both':['.JPG','.MOV','.JPG']}
         if [PureWindowsPath(n).suffix for n in names]!=expected_exts[expected_format]:
@@ -481,7 +520,8 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
         if edited_link not in card.outputs:
             raise ValueError('The newly saved cover has no playback association')
         previous_refreshes=len(preview)
-        Context.set(guest,selected,cover.key)
+        if existing_menu is None or 'saved_cover_action' not in editor:
+            Context.set(guest,selected,cover.key)
         open_editor()
         expected_packed = 256+['android','iphone','both'].index(expected_format)
         if (preview[previous_refreshes:]!=[MOVIE.key] or armed()!=3 or
@@ -493,6 +533,12 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
         second_link=f'A:\\DCIM\\R{second.key>>5:07X}.WLL'
         if second_link not in card.outputs:
             raise ValueError('The second edit did not create a link for its own cover')
+        if not cold and existing_menu is not None and 'saved_cover_action' in editor and expected_format == 'both':
+            open_editor()
+            if preview[-1] != MOVIE.key or armed() != 3:
+                raise ValueError('The second saved photo did not reopen its movie')
+            delayed = CardItem(108,'NIKON',14,'DSC_',0)
+            save_checked(delayed, 0, delayed_write=True)
         reopened = dict(selected_frame=second_index,seconds=float(times[second_index]),
                         files=[p.relative_to(destination).as_posix() for p in second_paths])
         for key,name,data in [('photo',cover.card_path,jpeg),
