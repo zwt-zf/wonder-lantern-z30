@@ -1,9 +1,11 @@
 """Run C1.20's movie-player still-image job with modeled media and DCF allocation."""
 import io
 import struct
+from contextlib import ExitStack
 
 from unicorn import UC_HOOK_CODE
-from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_SP
+from unicorn.arm_const import (UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0,
+                               UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_SP)
 
 from native_runtime import Context, RAM
 from z30_extensions.features import live_frame_save as frame
@@ -34,7 +36,6 @@ class FrameSave:
         # The player reads these dimensions to prepare the native image job.
         guest.u.mem_write(self.handle, struct.pack('<3H', 0, 360, 640))
         self.stubs = {
-            0x103e51a6: 0x11,  # paused player permits the requested operation
             0x104e51e8: 0, 0x10141aa8: 0, 0x103a220a: 1,
             0x103a261a: 0, 0x101993de: 0, 0x10211a0a: 0, 0x1021ae6a: 0,
             0x10219c56: 0, 0x104e69d6: self.handle,
@@ -86,7 +87,8 @@ class FrameSave:
         cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
 
     def prepare(self, movie, cover, *, allocated=True, accepted=True, count=1, files=1, busy=False,
-                ordinal=0, next_ordinal=None, after_request=None, decode_frame=None):
+                ordinal=0, next_ordinal=None, after_request=None, decode_frame=None, player_state=3,
+                position_ms=None):
         self.cover, self.count, self.files = cover, count, files
         self.allocated, self.accepted = allocated, accepted
         self.jobs = []
@@ -97,15 +99,89 @@ class FrameSave:
         self.decode_frame = decode_frame
         self.decode_ordinals = []
         self.word(self.callback_slot, 0x103e5bbf if busy else 0)
+        self.guest.call(0x103e8cec, (player_state,))
         self.guest.call(0x104e6890, (movie,))  # stock selection setter
-        self.guest.call(0x104e6ad6,(ordinal,))  # position update used by the stock player
+        if position_ms is None:
+            self.guest.call(0x104e6ad6,(ordinal,))
+        else:
+            self.receive_position(ordinal, position_ms)
 
-    def save(self, movie, cover, **options):
+    def receive_position(self, ordinal, milliseconds):
+        """Supply a media descriptor to the original player, without a display surface."""
+        guest = self.guest
+        released = []
+        def media(cpu, address, *_):
+            result = 0
+            if address == 0x10519d08:
+                if ready:
+                    dest = cpu.reg_read(UC_ARM_REG_R1)
+                    cpu.mem_write(dest, struct.pack('<2I', ordinal, milliseconds) + bytes(0x54))
+                else:
+                    result = 1
+            else:
+                released.append(cpu.reg_read(UC_ARM_REG_R0))
+            cpu.reg_write(UC_ARM_REG_R0, result)
+            cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
+
+        with ExitStack() as hooks:
+            for address in (0x10519d08, 0x10519e72):
+                hook = guest.u.hook_add(UC_HOOK_CODE, media, begin=address, end=address)
+                hooks.callback(guest.u.hook_del, hook)
+            player = guest.stock.words(0x104e6d68, 1)[0] - 16
+            for ready, expected in ((True, 9), (False, 5)):
+                result = guest.call(0x105018b0, (0, 0))
+                position = guest.call(0x104e6ae0)
+                time_ms, = struct.unpack('<I', guest.u.mem_read(player + 0x1bc, 4))
+                if (result, position, time_ms, released) != (expected, ordinal, milliseconds, [ordinal]):
+                    raise ValueError('Player lost the selected position while processing media descriptors')
+
+    def save(self, movie, cover, *, queued=False, **options):
         self.prepare(movie, cover, **options)
-        status = self.guest.call(0x103e72ce, (0, 1, self.output))
-        return dict(status=status, player_state=self.guest.u.mem_read(self.output, 1)[0],
+        if queued:
+            status, state = self.dispatch_save()
+        else:
+            status = self.guest.call(0x103e72ce, (0, 1, self.output))
+            state = self.guest.u.mem_read(self.output, 1)[0]
+        return dict(status=status, player_state=state,
                     jobs=self.jobs, decode_ordinals=self.decode_ordinals,
                     record=struct.unpack('<3I', self.guest.u.mem_read(self.record, 12)))
+
+    def dispatch_save(self):
+        guest = self.guest
+        wakes, completions, notifications = [], [], []
+
+        def wake(cpu, address, size, _):
+            wakes.append(cpu.reg_read(UC_ARM_REG_R1))
+            # The RTOS wake is scheduled after the command sender returns.
+            cpu.reg_write(UC_ARM_REG_R0, 0)
+            cpu.reg_write(UC_ARM_REG_PC, (address + size) | 1)
+
+        def completion(cpu, *_):
+            completions.append(tuple(cpu.reg_read(reg) for reg in
+                                     (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3)))
+
+        def notify_ui(cpu, *_):
+            notifications.append(cpu.reg_read(UC_ARM_REG_R0))
+            cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
+
+        hooks = []
+        try:
+            for address, callback in ((0x103e8bca, wake), (0x103e501a, completion),
+                                      (0x104e532a, notify_ui)):
+                hooks.append(guest.u.hook_add(UC_HOOK_CODE, callback, begin=address, end=address))
+            guest.call(0x1056a6c8)  # command sender used by the stock movie frame-save UI
+            if wakes != [0x800] or self.jobs or self.decode_ordinals:
+                raise ValueError('Player did not queue a single deferred frame save')
+            guest.call(0x103e853c, (0x800,))  # stock dispatch by current player state
+            guest.call(0x103e853c, (0x800,))  # another wake must not replay the command
+            event_base, = guest.stock.words(0x1055ff98, 1)
+            if (len(completions) != 1 or completions[0][:2] != (0, 1)
+                    or notifications != [event_base + 0x10]):
+                raise ValueError(f'Unexpected stock frame-save completions: {completions}')
+            return completions[0][2:]
+        finally:
+            for hook in hooks:
+                guest.u.hook_del(hook)
 
 
 def verify_frame_save(stock, image, report):

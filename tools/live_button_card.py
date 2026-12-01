@@ -418,6 +418,13 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
             raise ValueError('Returning to the original photo could not reopen its movie')
 
     times,previews = read_clip(media.movie)
+    if existing_menu is not None:
+        before = bytes(guest.u.mem_read(player.record,12))
+        denied = player.save(MOVIE.key,0,ordinal=1,player_state=0)
+        if (denied['status'] != 5 or denied['player_state'] != 0 or denied['jobs'] or
+                denied['decode_ordinals'] or bytes(guest.u.mem_read(player.record,12)) != before or armed()!=3):
+            raise ValueError('Inactive player changed the cover or left the edit')
+        playback_route['inactive_player_refused_save'] = True
     def save_checked(cover,index):
         card.add_items([(cover,io.BytesIO())])
         jpeg = io.BytesIO()
@@ -425,7 +432,13 @@ def verify_cover_edit(card,service,report,state,media,destination,expected_forma
             with av.open(str(media.movie)) as stream:
                 frame = next(f for i,f in enumerate(stream.decode(video=0),1) if i==ordinal)
                 frame.to_image().save(jpeg,format='JPEG',quality=95)
-        job = player.save(MOVIE.key,cover.key,ordinal=index+1,next_ordinal=len(times),decode_frame=decode)
+        job = player.save(MOVIE.key,cover.key,ordinal=index+1,next_ordinal=len(times),decode_frame=decode,
+                          queued=existing_menu is not None,
+                          position_ms=round(times[index]*1000) if existing_menu is not None else None)
+        if existing_menu is not None:
+            if job['player_state'] != 3 or len(job['jobs']) != 1 or job['decode_ordinals'] != [index+1]:
+                raise ValueError('Queued player command did not save the selected frame exactly once')
+            playback_route.setdefault('queued_save_ordinals', []).append(index+1)
         if job['status'] or job['record'][1:]!=(cover.key,MOVIE.key) or armed()!=start_mode:
             raise ValueError(f'Cover save failed to restore red-button shooting: {job}, {armed()}')
         service.write_cover(cover.card_path,jpeg.getvalue())
