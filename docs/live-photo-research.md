@@ -29,6 +29,8 @@
 
 复测时在已应用 JPEG、SD 和 AVC 模拟补丁的 QEMU 上运行 `tools/verify_firmware_update_qemu.py`，传入 `--qemu-root`、`--output-dir`、`--prepare-playback-card --index-playback-card --sd-image <模拟卡> --inspect-player-movie <卡内短片路径> --avc-input-reference <本地对应的 MP4>`。逐帧报告位于 `build/research/v37-avc-input/` 下 `checked-grouped`、`checked-capture`、`checked-stock` 三个目录中的 `avc-input.json`。三种格式均重新运行了拍摄和换封面组件测试。双格式用 `tools/verify_live_sd_take.py --video-size 1080p` 验证了两次拍摄以及重启后编辑，报告保存在同一目录的 `take-both/capture.json`。
 
+还用同一次双格式拍摄产生的高清封面、短片和关联记录，从照片编辑入口做了整机复测。原厂程序读到了卡上的 `DSC_0012.JPG`，JPEG 解码器写出了 1920×1080 的亮度和色度平面。取景屏缩放这张大图时，模拟器停在尚未支持的图像处理单元启动写入 `0x201009c0`。本次连续操作止于照片显示，尚未进入润饰菜单。复测在照片编辑菜单的命令中加入 `--avc-input-reference`，记录见 `linked-hd/stock-photo.json`。
+
 ### 拍照模式红键的两种用途
 
 对 Android、iPhone、双格式分别运行了按键组件测试。选「显示/隐藏图标」时，按下、按住和松开的三个开关事件均与 C 1.20 原厂代码逐项相同。切换到「录制实况」时，这三个事件对原厂显示控制不可见，实况拍摄任务仅收到一次请求。两个用途各自做了模拟断电重启，重新打开设置菜单后，红键用途和导出格式都与写卡的选择一致。另在录像停止应答超时后验证了下一次红键操作可完整交回原厂。
