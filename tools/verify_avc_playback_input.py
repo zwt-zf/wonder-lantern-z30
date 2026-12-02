@@ -494,7 +494,7 @@ def verify_movie_audio_groups(session, reference, groups):
     (session.out / 'movie-audio-output.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
 
 
-def inspect_movie_pause(session, reference):
+def inspect_movie_pause(session, reference, *, step=False):
     """Pause with the normal page key and match the player's position to actual LCD pixels."""
     import av
 
@@ -541,13 +541,37 @@ def inspect_movie_pause(session, reference):
                 samples = movie_lcd_samples(scaled_movie_pixels(decoded[1]))
                 expected.append(hashlib.sha256(samples).digest())
             path = session.frame(f'movie-pause-{attempt:02d}')
-            matches = expected[ordinal] == hashlib.sha256(screen_movie_samples(path)).digest()
+            matches = ordinal > 0 and expected[ordinal] == hashlib.sha256(screen_movie_samples(path)).digest()
             observations.append(dict(frame=ordinal, screenshot=path.name, matched=matches))
             if matches and previous == ordinal:
                 break
             previous = ordinal if matches else None
         else:
             raise ValueError(f'The paused LCD did not hold the reported reference frame: {observations}')
+        if step:
+            decoded = next(frames, None) if len(expected) <= ordinal + 1 else None
+            if decoded is not None:
+                expected.append(hashlib.sha256(movie_lcd_samples(scaled_movie_pixels(decoded[1]))).digest())
+            if len(expected) <= ordinal + 1 or expected[ordinal] == expected[ordinal + 1]:
+                raise ValueError('The step test requires a visually distinct next frame')
+            moves = []
+            for direction, key, target in [('right', 0x256, ordinal + 1), ('left', 0x255, ordinal)]:
+                if call(0x103ce96e, key):
+                    raise ValueError(f'The paused movie page declined the {direction} key')
+                for attempt in range(24):
+                    session.run_for(.12)
+                    position = call(0x104e6ae0)
+                    if call(0x1046109a) != 0xc183f85c:
+                        raise ValueError(f'The {direction} key left the paused movie page')
+                    image = session.frame(f'movie-step-{direction}-{attempt:02d}')
+                    if position == target and hashlib.sha256(screen_movie_samples(image)).digest() == expected[target]:
+                        break
+                else:
+                    raise ValueError(f'The {direction} key did not display reference frame {first_index + target - 1}')
+                moves.append(dict(key=direction, player_frame=target, reference_frame=first_index + target - 1,
+                                  screenshot=image.name))
+                (session.out / 'movie-step.json').write_text(json.dumps(dict(start=ordinal, moves=moves),
+                                                                        indent=2), encoding='utf-8')
     report = dict(playing_page='0xc183f830', paused_page='0xc183f85c', player_frame=ordinal,
                   reference_frame=first_index + ordinal - 1, observations=observations)
     (session.out / 'movie-pause.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
@@ -556,9 +580,9 @@ def inspect_movie_pause(session, reference):
 def inspect_avc_input(session, reference, *, check_output=False, check_ready=False, check_batch=False,
                       check_scale=False, check_screen=False, check_clock=False, check_fill=False,
                       check_audio=None, check_advance=False, check_codec_boot=False, check_pcm=False,
-                      check_pause=False):
+                      check_pause=False, check_step=False):
     if check_pause:
-        return inspect_movie_pause(session, reference)
+        return inspect_movie_pause(session, reference, step=check_step)
     if check_codec_boot:
         signature = session.remote.memory(0x80180000, 4)
         flags = int.from_bytes(session.remote.memory(0xc18091ec, 4), 'little')

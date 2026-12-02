@@ -1235,6 +1235,8 @@ def main(argv=None):
                    help='Require two distinct, ordered reference pictures on the movie panel')
     p.add_argument('--check-movie-pause', action='store_true',
                    help='Press Pause immediately after Play and compare the held LCD image with the reported source frame')
+    p.add_argument('--check-movie-step', action='store_true',
+                   help='Pause and verify that Right and Left each display the adjacent source frame')
     p.add_argument('--check-movie-codec-boot', action='store_true',
                    help='Model the audio processor boot response and verify that C1.20 accepted it')
     p.add_argument('--check-movie-audio-output', action='store_true',
@@ -1298,6 +1300,8 @@ def main(argv=None):
                                 not Path(a.playback_neighbor[1]).is_file()):
         p.error('--playback-neighbor requires a standalone screen comparison and a second local JPEG')
     editor_from_preview = a.photo_editor and a.open_playback_retouch
+    if a.check_movie_step:
+        a.check_movie_pause = True
     if a.check_movie_pause:
         if not a.avc_input_reference:
             p.error('--check-movie-pause needs --avc-input-reference')
@@ -1491,7 +1495,7 @@ def main(argv=None):
                                   check_clock=a.check_movie_clock, check_fill=a.check_movie_buffer_fill,
                                   check_audio=a.check_movie_audio_input, check_advance=a.check_movie_advance,
                                   check_codec_boot=a.check_movie_codec_boot, check_pcm=a.check_movie_audio_output,
-                                  check_pause=a.check_movie_pause)
+                                  check_pause=a.check_movie_pause, check_step=a.check_movie_step)
             return
         if a.publication_reference:
             from qemu_live_card import verify_publication,verify_menu_change
@@ -1704,7 +1708,7 @@ def main(argv=None):
                                           check_clock=a.check_movie_clock, check_fill=a.check_movie_buffer_fill,
                                           check_audio=a.check_movie_audio_input, check_advance=a.check_movie_advance,
                                           check_codec_boot=a.check_movie_codec_boot, check_pcm=a.check_movie_audio_output,
-                                          check_pause=a.check_movie_pause)
+                                          check_pause=a.check_movie_pause, check_step=a.check_movie_step)
                     if a.start_editor_movie:
                         s.input(0x103ce96e, [0x25b])
                         s.run_for(0.35)

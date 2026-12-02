@@ -1,0 +1,292 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -93,6 +93,12 @@
+     bool avc_notify_test;
+     bool avc_output_test;
+     bool avc_output_armed;
++    AVCodecContext *avc_decoder;
++    AVCodecParserContext *avc_parser;
++    AVFrame *avc_frame;
++    AVPacket *avc_packet;
++    unsigned avc_stream_used, avc_stream_pos;
++    bool avc_stream_failed;
+     uint32_t avc_pictures[13];
+     uint32_t avc_picture_index;
+     uint32_t avc_input_capacity;
+@@ -2378,7 +2384,7 @@
+     }
+     s->avc_start_requested = false;
+     s->avc_irq_status = 0x800;
+-    fprintf(stderr, "Z30_AVC_READY slot=%u\n", s->avc_delivered_count);
++    fprintf(stderr, "Z30_AVC_READY slot=%u\n", s->avc_delivered_count % (unsigned)ARRAY_SIZE(s->avc_pictures));
+     s->avc_surface_read = false;
+     qemu_set_irq(qdev_get_gpio_in(DEVICE(s->priv), 110 - 32), 1);
+ }
+@@ -2391,6 +2397,8 @@
+         timer_mod(s->avc_picture_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->avc_picture_period);
+     }
+ }
++
++static void z30_avc_refill(Z30LabState *s);
+ 
+ static void z30_avc_acknowledge(Z30LabState *s, uint32_t bits)
+ {
+@@ -2412,6 +2420,7 @@
+          * its surface. Keep that first picture until the consumer takes it. */
+         if (s->avc_surface_read) {
+             s->avc_delivered_count++;
++            z30_avc_refill(s);
+             s->avc_retried_slot = false;
+         } else if (!s->avc_retried_slot) {
+             s->avc_retried_slot = true;
+@@ -2422,94 +2431,133 @@
+     }
+ }
+ 
+-/* Process the first contiguous DMA submission after the native start.
+- * Do not flush an incomplete access unit or delayed pictures. Stop at
+- * the registered surface count so pending pictures cannot be overwritten. */
++static void z30_avc_stream_reset(Z30LabState *s)
++{
++    av_frame_free(&s->avc_frame);
++    av_packet_free(&s->avc_packet);
++    if (s->avc_parser) {
++        av_parser_close(s->avc_parser);
++        s->avc_parser = NULL;
++    }
++    avcodec_free_context(&s->avc_decoder);
++    s->avc_stream_used = 0;
++    s->avc_stream_pos = 0;
++    s->avc_stream_failed = false;
++}
++
++static bool z30_avc_stream_open(Z30LabState *s)
++{
++    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
++    s->avc_decoder = avcodec_alloc_context3(codec);
++    s->avc_parser = av_parser_init(AV_CODEC_ID_H264);
++    s->avc_frame = av_frame_alloc();
++    s->avc_packet = av_packet_alloc();
++    if (!codec || !s->avc_decoder || !s->avc_parser || !s->avc_frame || !s->avc_packet) {
++        return false;
++    }
++    s->avc_decoder->max_pixels = 1920 * 1088;
++    s->avc_decoder->thread_count = 1;
++    s->avc_decoder->err_recognition = AV_EF_EXPLODE;
++    return avcodec_open2(s->avc_decoder, codec, NULL) >= 0;
++}
++
++/* Decode only bytes already transferred to this ring. Keep parser state
++ * across transfers, including access units split between DMA submissions. */
++static void z30_avc_refill(Z30LabState *s)
++{
++    unsigned slots = ARRAY_SIZE(s->avc_pictures);
++    unsigned target = s->avc_delivered_count ? 2 : slots;
++    if (!s->avc_decoder || s->avc_stream_failed ||
++        s->avc_ready_count - s->avc_delivered_count >= target) {
++        return;
++    }
++    const unsigned chunk = 64 * KiB;
++    g_autofree uint8_t *buffer = NULL;
++    unsigned start = s->avc_stream_pos, end = start;
++    while (s->avc_ready_count - s->avc_delivered_count < target) {
++        int rc = avcodec_receive_frame(s->avc_decoder, s->avc_frame);
++        if (rc == 0) {
++            unsigned slot = s->avc_ready_count % slots;
++            if (!z30_avc_store_picture(s, slot, s->avc_frame)) {
++                s->avc_stream_failed = true;
++                return;
++            }
++            av_frame_unref(s->avc_frame);
++            if (!s->avc_ready_count && s->avc_decoder->framerate.num > 0 &&
++                s->avc_decoder->framerate.den > 0) {
++                s->avc_picture_period = av_rescale(s->avc_decoder->framerate.den,
++                    1000000000, s->avc_decoder->framerate.num);
++                fprintf(stderr, "Z30_AVC_PERIOD ns=%" PRId64 " rate=%d/%d\n",
++                        s->avc_picture_period, s->avc_decoder->framerate.num,
++                        s->avc_decoder->framerate.den);
++            }
++            s->avc_ready_count++;
++            continue;
++        }
++        if (rc != AVERROR(EAGAIN)) {
++            s->avc_stream_failed = true;
++            return;
++        }
++        if (s->avc_stream_pos == s->avc_stream_used) {
++            return;
++        }
++        if (s->avc_stream_pos == end) {
++            start = end;
++            end += MIN(chunk, s->avc_stream_used - start);
++            if (!buffer) {
++                buffer = g_malloc(chunk + AV_INPUT_BUFFER_PADDING_SIZE);
++            }
++            cpu_physical_memory_read(s->avc_input_base[0] + start, buffer, end - start);
++            memset(buffer + end - start, 0, AV_INPUT_BUFFER_PADDING_SIZE);
++        }
++        int n = av_parser_parse2(s->avc_parser, s->avc_decoder,
++                                 &s->avc_packet->data, &s->avc_packet->size,
++                                 buffer + (s->avc_stream_pos - start), end - s->avc_stream_pos,
++                                 AV_NOPTS_VALUE, AV_NOPTS_VALUE, s->avc_stream_pos);
++        if (n < 0 || (!n && !s->avc_packet->size) ||
++            (s->avc_packet->size && avcodec_send_packet(s->avc_decoder, s->avc_packet) < 0)) {
++            s->avc_stream_failed = true;
++            return;
++        }
++        s->avc_stream_pos += n;
++    }
++}
++
+ static void z30_avc_receive(Z30LabState *s, uint32_t dst, uint32_t len)
+ {
+     uint32_t base = s->avc_input_base[0];
+-    if (!s->avc_output_armed || dst < base || dst - base >= 4096) {
++    if (!base || dst < base || !len || s->avc_stream_failed ||
++        (!s->avc_stream_used && (!s->avc_output_armed || dst - base >= 4096)) ||
++        (s->avc_stream_used && dst - base != s->avc_stream_used)) {
+         return;
+     }
+     uint64_t used = (uint64_t)dst - base + len;
+-    if (!base || s->avc_chroma_offset != 1920 * 1088 ||
+-        used > s->avc_input_capacity || used > 8 * MiB ||
+-        !z30_display_ram_range(base, used)) {
++    if (s->avc_chroma_offset != 1920 * 1088 || used > s->avc_input_capacity ||
++        used > 8 * MiB || !z30_display_ram_range(base, used)) {
+         return;
+     }
+-    for (unsigned i = 0; i < ARRAY_SIZE(s->avc_pictures); i++) {
+-        uint32_t address = s->avc_pictures[i];
+-        if (!z30_display_ram_range(address, Z30_AVC_PICTURE_BYTES) ||
+-            (i && address != (uint64_t)s->avc_pictures[i - 1] + Z30_AVC_PICTURE_BYTES) ||
+-            ((uint64_t)base < (uint64_t)address + Z30_AVC_PICTURE_BYTES &&
+-             (uint64_t)address < (uint64_t)base + s->avc_input_capacity)) {
++    if (!s->avc_stream_used) {
++        for (unsigned i = 0; i < ARRAY_SIZE(s->avc_pictures); i++) {
++            uint32_t address = s->avc_pictures[i];
++            if (!z30_display_ram_range(address, Z30_AVC_PICTURE_BYTES) ||
++                (i && address != (uint64_t)s->avc_pictures[i - 1] + Z30_AVC_PICTURE_BYTES) ||
++                ((uint64_t)base < (uint64_t)address + Z30_AVC_PICTURE_BYTES &&
++                 (uint64_t)address < (uint64_t)base + s->avc_input_capacity)) {
++                return;
++            }
++        }
++        if (!z30_avc_stream_open(s)) {
++            s->avc_stream_failed = true;
+             return;
+         }
+     }
+-    g_autofree uint8_t *bytes = g_malloc0(used + AV_INPUT_BUFFER_PADDING_SIZE);
+-    cpu_physical_memory_read(base, bytes, used);
+-    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+-    AVCodecContext *context = avcodec_alloc_context3(codec);
+-    AVCodecParserContext *parser = av_parser_init(AV_CODEC_ID_H264);
+-    AVFrame *frame = av_frame_alloc();
+-    AVPacket *packet = av_packet_alloc();
+-    unsigned slot = 0;
+-
+-    if (!codec || !context || !parser || !frame || !packet) {
+-        goto finish;
+-    }
+-    context->max_pixels = 1920 * 1088;
+-    context->thread_count = 1;
+-    context->err_recognition = AV_EF_EXPLODE;
+-    if (avcodec_open2(context, codec, NULL) < 0) {
+-        goto finish;
+-    }
+-    for (unsigned pos = 0; pos < used && slot < ARRAY_SIZE(s->avc_pictures); ) {
+-        int consumed = av_parser_parse2(parser, context, &packet->data, &packet->size,
+-                                        bytes + pos, used - pos, AV_NOPTS_VALUE,
+-                                        AV_NOPTS_VALUE, pos);
+-        if (consumed < 0 || (!consumed && !packet->size)) {
+-            break;
+-        }
+-        pos += consumed;
+-        if (!packet->size) {
+-            continue;
+-        }
+-        if (avcodec_send_packet(context, packet) < 0) {
+-            break;
+-        }
+-        while (slot < ARRAY_SIZE(s->avc_pictures)) {
+-            int result = avcodec_receive_frame(context, frame);
+-            if (result == AVERROR(EAGAIN)) {
+-                break;
+-            }
+-            if (result < 0 || !z30_avc_store_picture(s, slot, frame)) {
+-                goto finish;
+-            }
+-            slot++;
+-            av_frame_unref(frame);
+-        }
+-    }
+-finish:
+-    if (slot) {
+-        s->avc_output_armed = false;
+-        if (s->avc_notify_test) {
+-            if (context->framerate.num > 0 && context->framerate.den > 0) {
+-                s->avc_picture_period = av_rescale(context->framerate.den, 1000000000, context->framerate.num);
+-            }
+-            fprintf(stderr,"Z30_AVC_PERIOD ns=%" PRId64 " rate=%d/%d\n",s->avc_picture_period,context->framerate.num,context->framerate.den);
+-            s->avc_ready_count = slot;
+-            z30_avc_schedule_ready(s);
+-        }
+-    }
+-    av_packet_free(&packet);
+-    av_frame_free(&frame);
+-    if (parser) {
+-        av_parser_close(parser);
+-    }
+-    avcodec_free_context(&context);
+-}
+-
++    s->avc_stream_used = used;
++    s->avc_output_armed = false;
++    z30_avc_refill(s);
++    if (s->avc_notify_test) {
++        z30_avc_schedule_ready(s);
++    }
++}
+ #endif
+ 
+ static void z30_copy_complete(void *opaque)
+@@ -3951,8 +3999,9 @@
+                 s->avc_surface_read = false;
+             } else if (s->avc_draining && value == 0x1000) {
+                 if (s->avc_surface_read && s->avc_delivered_count < s->avc_ready_count) {
+-                    fprintf(stderr, "Z30_AVC_DRAIN slot=%u\n", s->avc_delivered_count);
++                    fprintf(stderr, "Z30_AVC_DRAIN slot=%u\n", s->avc_delivered_count % (unsigned)ARRAY_SIZE(s->avc_pictures));
+                     s->avc_delivered_count++;
++                    z30_avc_refill(s);
+                 }
+                 s->avc_draining = false;
+                 s->avc_surface_read = false;
+@@ -3971,16 +4020,17 @@
+             }
+             break;
+         case 0x24070490:
++            z30_avc_stream_reset(s);
++            s->avc_ready_count = 0;
++            s->avc_delivered_count = 0;
+             if (s->avc_notify_test) {
+                 timer_del(s->avc_picture_timer);
+-                s->avc_ready_count = 0;
+                 s->avc_start_requested = false;
+                 s->avc_command_pending = false;
+                 s->avc_draining = false;
+                 s->avc_picture_period = 1000000;
+                 s->avc_retried_slot = false;
+                 s->avc_surface_read = false;
+-                s->avc_delivered_count = 0;
+                 s->avc_irq_status = 0;
+                 s->avc_release_pending = false;
+                 qemu_set_irq(qdev_get_gpio_in(DEVICE(s->priv), 110 - 32), 0);
+@@ -4071,7 +4121,7 @@
+         case 0x24070c28: result = s->avc_irq_status; break;
+         case 0x24070fc0:
+             result = s->avc_draining && s->avc_delivered_count >= s->avc_ready_count
+-                ? 0x80 : s->avc_delivered_count;
++                ? 0x80 : s->avc_delivered_count % ARRAY_SIZE(s->avc_pictures);
+             break;
+         case 0x24070d08: result = ((1088 / 16 - 1) << 8) | (1920 / 16 - 1); break;
+         case 0x240704d4:
