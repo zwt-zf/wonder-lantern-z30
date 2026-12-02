@@ -239,7 +239,8 @@ class VirtualCamera:
             self.video.codec_context.thread_count = 1
             self.picture_units = av.bitstream.BitStreamFilterContext('filter_units=remove_types=6', 'h264')
             self.audio = self.container.add_stream('aac', rate=RATE)
-            self.audio.layout = 'mono'
+            self.audio.layout = 'stereo'
+            self.audio.bit_rate = 256000
             self.events.append(dict(event='start', time_ms=0))
         elif request == 5 and self.container is not None:
             self.write_video(None)
@@ -275,9 +276,12 @@ class VirtualCamera:
             self.write_video(frame)
             self.frames += 1
         count = self.elapsed_ms * RATE // 1000 - first_sample
-        wave = array('h', (round(1600 * math.sin(2*math.pi*330*i/RATE))
-                           for i in range(first_sample, first_sample+count)))
-        audio = av.AudioFrame(format='s16', layout='mono', samples=count)
+        # Distinct left and right tones expose a lost or swapped channel on export.
+        wave = array('h')
+        for i in range(first_sample, first_sample + count):
+            phase = 2 * math.pi * i / RATE
+            wave.extend((round(1600 * math.sin(330 * phase)), round(1600 * math.sin(550 * phase))))
+        audio = av.AudioFrame(format='s16', layout='stereo', samples=count)
         audio.sample_rate, audio.time_base, audio.pts = RATE, Fraction(1,RATE), first_sample
         audio.planes[0].update(wave.tobytes())
         for packet in self.audio.encode(audio):
