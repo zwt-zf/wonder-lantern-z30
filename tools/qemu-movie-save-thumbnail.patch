@@ -1,0 +1,137 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -114,6 +114,7 @@
+     bool playback_scale_armed;
+     unsigned cover_unit[2];
+     bool cover_preview_armed;
++    bool cover_thumbnail_armed;
+     unsigned movie_scale_stage;
+     bool jpeg_transfer_rows_test;
+     bool jpeg_reset_busy;
+@@ -1828,6 +1829,7 @@
+         }
+         if (addr == 0x2010002c && *value < 16) {
+             s->image_transfer_selected = *value;
++            s->cover_thumbnail_armed = false;
+             if (*value == 2 || *value == 4) {
+                 s->cover_unit[(*value - 2) / 2] = 0;
+             } else if (*value == 6) {
+@@ -4258,7 +4260,7 @@
+ 
+ /* Photo playback uses NV16 planes and movie playback uses NV12.
+  * Approximate its downsampling with nearest-neighbour pixel centres. */
+-static bool z30_playback_scale(Z30LabState *s, unsigned source, unsigned dest, uint32_t completion)
++static bool z30_playback_scale(Z30LabState *s, unsigned source, unsigned dest, uint32_t completion, unsigned border)
+ {
+     bool movie = source == 8;
+     const uint32_t *src = s->image_transfer_config[source];
+@@ -4267,9 +4269,9 @@
+     unsigned dw = dst[8] & 0xffff, dh = dst[8] >> 16;
+ 
+     if (src[0] != (movie ? 0x09000201 : 0x09000001) || dst[0] != src[0] ||
+-        src[1] != 0x10000 || dst[1] != src[1] ||
++        src[1] != (border ? 0 : 0x10000) || dst[1] != 0x10000 ||
+         !dw || !dh || dw > sw || dh > sh || ((sw | dw) & 1) ||
+-        sw > 4096 || sh > 4096) {
++        sw > 4096 || sh > 4096 || 2 * border >= dh || (movie && border)) {
+         return false;
+     }
+     for (unsigned p = 0; p < 2; p++) {
+@@ -4292,7 +4294,12 @@
+ 
+         cpu_physical_memory_read(src[9 + p], input, (size_t)ss * src_rows);
+         for (unsigned y = 0; y < dst_rows; y++) {
+-            unsigned sy = (2 * y + 1) * src_rows / (2 * dst_rows);
++            if (y < border || y >= dst_rows - border) {
++                memset(row, p ? 128 : 0, dw);
++                cpu_physical_memory_write(dst[9 + p] + (hwaddr)y * ds, row, dw);
++                continue;
++            }
++            unsigned sy = (2 * (y - border) + 1) * src_rows / (2 * (dst_rows - 2 * border));
+             for (unsigned x = 0; x < dw / sample_bytes; x++) {
+                 unsigned sx = (2 * x + 1) * sw / (2 * dw);
+                 memcpy(row + x * sample_bytes, input + sy * ss + sx * sample_bytes,
+@@ -4337,7 +4344,55 @@
+         return true;
+     }
+     s->movie_scale_stage = 0;
+-    return z30_playback_scale(s, 8, 1, 0x30);
++    return z30_playback_scale(s, 8, 1, 0x30, 0);
++}
++
++/* The 640x360 preview is fitted into a 160x120 EXIF thumbnail. C1.20
++ * may assign the job to either of two pairs of DMA channels. Check the
++ * scale and offset in the uploaded program before interpreting the layout. */
++static bool z30_cover_thumbnail(Z30LabState *s, hwaddr addr)
++{
++    unsigned dest = s->image_transfer_selected;
++    if (dest != 2 && dest != 8) {
++        return false;
++    }
++    const uint32_t *src = s->image_transfer_config[dest - 1];
++    const uint32_t *dst = s->image_transfer_config[dest];
++    if (src[0] != 0x09000001 || dst[0] != src[0] || src[1] ||
++        src[2] != 0x00800000 || src[3] != 0x80 || dst[1] != 0x10000 ||
++        src[8] != ((360u << 16) | 640) || dst[8] != ((120u << 16) | 160)) {
++        return false;
++    }
++    if (addr == (dest == 2 ? 0x201009c0 : 0x20100bc0)) {
++        s->cover_thumbnail_armed = true;
++        return true;
++    }
++    if (addr != 0x201008c0 || !s->cover_thumbnail_armed) {
++        return false;
++    }
++    s->cover_thumbnail_armed = false;
++    uint32_t program = s->image_unit_config[0xd0 / 4];
++    uint8_t ptr[4], scale[28];
++    if (!z30_display_ram_range(program, 0x5c)) {
++        return false;
++    }
++    cpu_physical_memory_read(program + 0x58, ptr, sizeof(ptr));
++    uint32_t scale_addr = ldl_le_p(ptr);
++    if (!z30_display_ram_range(scale_addr, sizeof(scale))) {
++        return false;
++    }
++    cpu_physical_memory_read(scale_addr, scale, sizeof(scale));
++    if (ldl_le_p(scale) != 0x8000 || ldl_le_p(scale + 4) != 0xffc48000 ||
++        ldl_le_p(scale + 8) != 0x20000 || ldl_le_p(scale + 20) != 0x20000 ||
++        ldl_le_p(scale + 24) != ((240u << 16) | 320)) {
++        return false;
++    }
++    if (!z30_playback_scale(s, dest - 1, dest, dest == 2 ? 0x20 : 0x100, 15)) {
++        return false;
++    }
++    fprintf(stderr, "Z30_COVER_THUMBNAIL y=%08x uv=%08x out_y=%08x out_uv=%08x\n",
++            src[9], src[10], dst[9], dst[10]);
++    return true;
+ }
+ 
+ /* Full-size image transfers programmed by Save current frame. The first
+@@ -4360,7 +4415,7 @@
+         }
+         if (addr == 0x201008a0 && s->cover_preview_armed) {
+             s->cover_preview_armed = false;
+-            if (z30_playback_scale(s, 5, 6, 0x80)) {
++            if (z30_playback_scale(s, 5, 6, 0x80, 0)) {
+                 fprintf(stderr, "Z30_COVER_PREVIEW y=%08x uv=%08x out_y=%08x out_uv=%08x\n",
+                         full[9], full[10], small[9], small[10]);
+                 return true;
+@@ -4423,7 +4478,7 @@
+ {
+     Z30LabState *s = opaque;
+     if (s->playback_scale_test && size == 4 && value == 1) {
+-        if (z30_cover_stage(s, addr) || z30_movie_scale_stage(s, addr)) {
++        if (z30_cover_thumbnail(s, addr) || z30_cover_stage(s, addr) || z30_movie_scale_stage(s, addr)) {
+             return;
+         }
+         if (addr == 0x201009c0) {
+@@ -4432,7 +4487,7 @@
+         }
+         if (addr == 0x201008a0 && s->playback_scale_armed) {
+             s->playback_scale_armed = false;
+-            if (z30_playback_scale(s, 1, 2, 0x10)) {
++            if (z30_playback_scale(s, 1, 2, 0x10, 0)) {
+                 return;
+             }
+         }

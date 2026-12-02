@@ -494,8 +494,8 @@ def verify_movie_audio_groups(session, reference, groups):
     (session.out / 'movie-audio-output.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
 
 
-def inspect_save_input(session, reference, target, *, check_preview=False):
-    """Check the saved frame at submission and optionally through the 640x360 preview transfer."""
+def inspect_save_input(session, reference, target, *, check_preview=False, check_thumbnail=False):
+    """Check the saved frame at submission and through the requested preview or thumbnail transfer."""
     import av
 
     def call(address, *args):
@@ -528,7 +528,10 @@ def inspect_save_input(session, reference, target, *, check_preview=False):
     verified = []
     accepted = False
     log_position = (session.out / 'devices.log').stat().st_size
-    transfers = re.compile(rb'Z30_COVER_(TRANSFER path=[01]|PREVIEW) y=([0-9a-f]+) uv=([0-9a-f]+) '
+    sequence = [b'TRANSFER path=0', b'TRANSFER path=1', b'PREVIEW']
+    if check_thumbnail:
+        sequence.append(b'THUMBNAIL')
+    transfers = re.compile(rb'Z30_COVER_(TRANSFER path=[01]|PREVIEW|THUMBNAIL) y=([0-9a-f]+) uv=([0-9a-f]+) '
                            rb'out_y=([0-9a-f]+) out_uv=([0-9a-f]+)')
 
     def observe(remote, regs):
@@ -564,10 +567,9 @@ def inspect_save_input(session, reference, target, *, check_preview=False):
                 records = transfers.findall(log.read())
                 log_position = log.tell()
             for tag, a, b, c, d in records:
-                sequence = [b'TRANSFER path=0', b'TRANSFER path=1', b'PREVIEW']
                 src = (int(a, 16), int(b, 16))
                 dst = (int(c, 16), int(d, 16))
-                if len(verified) >= 3 or tag != sequence[len(verified)] or src != source['address']:
+                if len(verified) >= len(sequence) or tag != sequence[len(verified)] or src != source['address']:
                     raise ValueError('Cover processor used unexpected image buffers or transfer order')
                 y, uv = source['y'], source['uv']
                 if not verified:
@@ -577,13 +579,21 @@ def inspect_save_input(session, reference, target, *, check_preview=False):
                     y = b''.join(y[row*1920+1:(row+1)*1920:3] for row in range(1, 1080, 3))
                     uv = b''.join(uv[row*1920+x:row*1920+x+2]
                                   for row in range(1, 1080, 3) for x in range(2, 1920, 6))
+                elif tag == b'THUMBNAIL':
+                    # Independent construction of the 160x90 picture with 15 black rows on each side.
+                    bars = 160 * 15
+                    y = bytes(bars) + b''.join(y[r*640+2:(r+1)*640:4]
+                                              for r in range(2, 360, 4)) + bytes(bars)
+                    neutral = bytes([128]) * bars
+                    uv = neutral + b''.join(uv[r*640+x:r*640+x+2] for r in range(2, 360, 4)
+                                            for x in range(4, 640, 8)) + neutral
                 if remote.memory(dst[0], len(y)) != y or remote.memory(dst[1], len(uv)) != uv:
                     raise ValueError(f'Cover pixels differ after {tag.decode()}')
                 verified.append(dict(stage=tag.decode(), bytes_per_plane=len(y),
                                      luma_sha256=hashlib.sha256(y).hexdigest(),
                                      chroma_sha256=hashlib.sha256(uv).hexdigest()))
                 source.update(y=y, uv=uv, address=dst)
-        if accepted and (not check_preview or len(verified) == 3):
+        if accepted and (not check_preview or len(verified) == len(sequence)):
             raise Verified()
         return {}
 
@@ -593,12 +603,13 @@ def inspect_save_input(session, reference, target, *, check_preview=False):
     except Verified:
         (session.out / 'movie-save-input.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
         if check_preview:
-            (session.out / 'movie-save-preview.json').write_text(json.dumps(verified, indent=2), encoding='utf-8')
+            name = 'movie-save-thumbnail.json' if check_thumbnail else 'movie-save-preview.json'
+            (session.out / name).write_text(json.dumps(verified, indent=2), encoding='utf-8')
         return
     raise ValueError('The Save key returned before the requested image transfers were verified')
 
 
-def inspect_movie_pause(session, reference, *, step=False, save_input=False, save_preview=False):
+def inspect_movie_pause(session, reference, *, step=False, save_input=False, save_preview=False, save_thumbnail=False):
     """Pause with the normal page key and match the player's position to actual LCD pixels."""
     import av
 
@@ -663,6 +674,18 @@ def inspect_movie_pause(session, reference, *, step=False, save_input=False, sav
             if step:
                 keys.append(('left', 0x255, ordinal))
             for direction, key, target in keys:
+                if direction == 'right':
+                    for _ in range(18):
+                        if call(0x1046109a) != 0xc183f85c or call(0x104e6ae0) != target - 1:
+                            raise ValueError('The paused position changed while waiting for the Right key')
+                        # Read the two positions compared by the native Right-key
+                        # predicate, then check the shared playback busy state.
+                        current, last = struct.unpack('<2I', session.remote.memory(0xc206a6b4, 8))
+                        if current < last and call(0x1040c796, 0xc183f85c):
+                            break
+                        session.run_for(.025)
+                    else:
+                        raise ValueError('The paused player did not enable the Right key')
                 if call(0x103ce96e, key):
                     raise ValueError(f'The paused movie page declined the {direction} key')
                 for attempt in range(24):
@@ -683,16 +706,18 @@ def inspect_movie_pause(session, reference, *, step=False, save_input=False, sav
                   reference_frame=first_index + ordinal - 1, observations=observations)
     (session.out / 'movie-pause.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
     if save_input:
-        inspect_save_input(session, reference, first_index + target - 1, check_preview=save_preview)
+        inspect_save_input(session, reference, first_index + target - 1, check_preview=save_preview,
+                           check_thumbnail=save_thumbnail)
 
 
 def inspect_avc_input(session, reference, *, check_output=False, check_ready=False, check_batch=False,
                       check_scale=False, check_screen=False, check_clock=False, check_fill=False,
                       check_audio=None, check_advance=False, check_codec_boot=False, check_pcm=False,
-                      check_pause=False, check_step=False, check_save_input=False, check_save_preview=False):
+                      check_pause=False, check_step=False, check_save_input=False, check_save_preview=False,
+                      check_save_thumbnail=False):
     if check_pause:
         return inspect_movie_pause(session, reference, step=check_step, save_input=check_save_input,
-                                   save_preview=check_save_preview)
+                                   save_preview=check_save_preview, save_thumbnail=check_save_thumbnail)
     if check_codec_boot:
         signature = session.remote.memory(0x80180000, 4)
         flags = int.from_bytes(session.remote.memory(0xc18091ec, 4), 'little')
