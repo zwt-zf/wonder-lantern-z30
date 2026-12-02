@@ -1245,6 +1245,8 @@ def main(argv=None):
                    help='Also verify the 160x120 letterboxed thumbnail of the selected cover')
     p.add_argument('--check-movie-save-jpeg', action='store_true',
                    help='Decode the full-size JPEG from camera memory and compare it with the selected movie frame')
+    p.add_argument('--finish-movie-save', action='store_true',
+                   help='Verify the selected JPEG and allow the original Save current frame key to finish')
     p.add_argument('--check-movie-codec-boot', action='store_true',
                    help='Model the audio processor boot response and verify that C1.20 accepted it')
     p.add_argument('--check-movie-audio-output', action='store_true',
@@ -1308,6 +1310,8 @@ def main(argv=None):
                                 not Path(a.playback_neighbor[1]).is_file()):
         p.error('--playback-neighbor requires a standalone screen comparison and a second local JPEG')
     editor_from_preview = a.photo_editor and a.open_playback_retouch
+    if a.finish_movie_save:
+        a.check_movie_save_jpeg = True
     if a.check_movie_save_jpeg:
         a.check_movie_save_thumbnail = True
     if a.check_movie_save_thumbnail:
@@ -1513,7 +1517,8 @@ def main(argv=None):
                                   check_codec_boot=a.check_movie_codec_boot, check_pcm=a.check_movie_audio_output,
                                   check_pause=a.check_movie_pause, check_step=a.check_movie_step,
                                   check_save_input=a.check_movie_save_input, check_save_preview=a.check_movie_save_preview,
-                                  check_save_thumbnail=a.check_movie_save_thumbnail, check_save_jpeg=a.check_movie_save_jpeg)
+                                  check_save_thumbnail=a.check_movie_save_thumbnail, check_save_jpeg=a.check_movie_save_jpeg,
+                                  finish_save=a.finish_movie_save)
             return
         if a.publication_reference:
             from qemu_live_card import verify_publication,verify_menu_change
@@ -1728,7 +1733,8 @@ def main(argv=None):
                                           check_codec_boot=a.check_movie_codec_boot, check_pcm=a.check_movie_audio_output,
                                           check_pause=a.check_movie_pause, check_step=a.check_movie_step,
                                           check_save_input=a.check_movie_save_input, check_save_preview=a.check_movie_save_preview,
-                                          check_save_thumbnail=a.check_movie_save_thumbnail, check_save_jpeg=a.check_movie_save_jpeg)
+                                          check_save_thumbnail=a.check_movie_save_thumbnail, check_save_jpeg=a.check_movie_save_jpeg,
+                                          finish_save=a.finish_movie_save)
                     if a.start_editor_movie:
                         s.input(0x103ce96e, [0x25b])
                         s.run_for(0.35)

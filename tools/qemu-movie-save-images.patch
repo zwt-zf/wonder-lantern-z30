@@ -1,0 +1,89 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -3886,7 +3886,7 @@
+     longjmp(writer->jump, 1);
+ }
+ 
+-/* First full-resolution encoder job observed in C1.20 Save current frame.
++/* Main picture, preview and thumbnail jobs in C1.20 Save current frame.
+  * Honor the uploaded quantizers, native 4:2:2 planes and destination limit.
+  * Report the actual byte counts to the native interrupt handler. */
+ static bool z30_encode_current_frame(Z30LabState *s)
+@@ -3896,8 +3896,28 @@
+     uint32_t ya = r[0x430 / 4], ca = r[0x434 / 4], out = r[0x440 / 4];
+     uint64_t capacity = (uint64_t)r[0x458 / 4] * 512;
+     size_t size = (size_t)w * h;
++    /* Bounded single transfers have no sector limit in register 458.
++     * Check the active native reservation before writing preview or thumb. */
++    if (!capacity && ((w == 640 && h == 360) || (w == 160 && h == 120))) {
++        uint8_t ptr[4], job[0x84];
++        cpu_physical_memory_read(0xc1801cdc, ptr, sizeof(ptr));
++        uint32_t address = ldl_le_p(ptr);
++        if (!z30_display_ram_range(address, sizeof(job))) {
++            return false;
++        }
++        cpu_physical_memory_read(address, job, sizeof(job));
++        if ((uint32_t)ldl_le_p(job + 0x70) != ya || (uint32_t)ldl_le_p(job + 0x74) != ca ||
++            (uint32_t)ldl_le_p(job + 0x80) != out || ldl_le_p(job + 0x10) != 1) {
++            return false;
++        }
++        capacity = ldq_le_p(job + 0x68);
++    }
++    unsigned ow = r[0x1c / 4], oh = r[0x18 / 4];
++    bool trial = w == 640 && h == 360 && ow == 160 && oh == 90;
++    unsigned factor = trial ? 4 : 1;
+     if (r[0] != 0x31 || r[0x10 / 4] != 0x3c || r[0xc / 4] != 0x14 || r[0x14 / 4] != 0 ||
+-        (w != 1920 || h != 1080) || r[0x1c / 4] != w || r[0x18 / 4] != h ||
++        !((w == 1920 && h == 1080) || (w == 640 && h == 360) || (w == 160 && h == 120)) ||
++        (!trial && (ow != w || oh != h)) || !capacity ||
+         stride != w || r[0x414 / 4] != w || capacity > 16 * MiB ||
+         !z30_display_ram_range(ya, size) || !z30_display_ram_range(ca, size) ||
+         !z30_display_ram_range(out, capacity) ||
+@@ -3927,8 +3947,8 @@
+     }
+     jpeg_create_compress(c);
+     jpeg_mem_dest(c, &writer->bytes, &writer->length);
+-    c->image_width = w;
+-    c->image_height = h;
++    c->image_width = ow;
++    c->image_height = oh;
+     c->input_components = 3;
+     c->in_color_space = JCS_YCbCr;
+     jpeg_set_defaults(c);
+@@ -3950,15 +3970,31 @@
+         }
+         jpeg_add_quant_table(c, t, q, 100, TRUE);
+     }
++    if (factor != 1) {
++        /* Sample the center of each requested source group. C1.20 can request
++         * a smaller encoder pass before submitting the final preview. */
++        for (unsigned dy = 0; dy < oh; dy++) {
++            unsigned sy = dy * factor + factor / 2;
++            for (unsigned dx = 0; dx < ow; dx++) {
++                unsigned sx = dx * factor + factor / 2;
++                y[dy * ow + dx] = y[sy * w + sx];
++            }
++            for (unsigned dx = 0; dx < ow / 2; dx++) {
++                unsigned sx = dx * factor + factor / 2;
++                u[dy * ow / 2 + dx] = u[sy * w / 2 + sx];
++                v[dy * ow / 2 + dx] = v[sy * w / 2 + sx];
++            }
++        }
++    }
+     jpeg_start_compress(c, TRUE);
+-    while (c->next_scanline < h) {
++    while (c->next_scanline < oh) {
+         JSAMPROW rows[3][DCTSIZE];
+         JSAMPARRAY planes[] = { rows[0], rows[1], rows[2] };
+         for (unsigned j = 0; j < DCTSIZE; j++) {
+-            unsigned row = MIN(c->next_scanline + j, h - 1);
+-            rows[0][j] = y + (size_t)row * w;
+-            rows[1][j] = u + (size_t)row * w / 2;
+-            rows[2][j] = v + (size_t)row * w / 2;
++            unsigned row = MIN(c->next_scanline + j, oh - 1);
++            rows[0][j] = y + (size_t)row * ow;
++            rows[1][j] = u + (size_t)row * ow / 2;
++            rows[2][j] = v + (size_t)row * ow / 2;
+         }
+         jpeg_write_raw_data(c, planes, DCTSIZE);
+     }

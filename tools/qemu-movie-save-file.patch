@@ -1,0 +1,93 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -122,6 +122,7 @@
+     unsigned movie_scale_stage;
+     bool jpeg_transfer_rows_test;
+     bool jpeg_reset_busy;
++    uint32_t exif_copy_regs[0x34 / 4];
+     uint32_t jpeg_setup_regs[0x500 / 4];
+     bool graphics_profile;
+     Z30GPU *gpu;
+@@ -4295,6 +4296,66 @@
+     return true;
+ }
+ 
++/* C1.20 channel 1: bounded rectangular memory transfers used while
++ * assembling a JPEG. The interrupt handler acknowledges status bit zero. */
++static bool z30_cover_copy_access(Z30LabState *s, hwaddr addr, unsigned size,
++                                  bool write, uint64_t *value)
++{
++    if (!s->jpeg_pixel_test || size != 4 || (addr & 3) ||
++        addr < 0x20070040 || addr > 0x20070070) {
++        return false;
++    }
++    unsigned off = addr - 0x20070040;
++    uint32_t *r = s->exif_copy_regs;
++    if (!write && (off == 4 || off == 8 || (off >= 0x10 && off <= 0x30))) {
++        *value = r[off / 4];
++        return true;
++    }
++    if (!write) {
++        return false;
++    }
++    if (off == 8) {
++        r[2] &= ~(uint32_t)*value;
++        qemu_set_irq(qdev_get_gpio_in(DEVICE(s->priv), 104 - 32), !!(r[2] & r[1]));
++        return true;
++    }
++    if (off == 0x10 && *value == 1) {
++        unsigned ss = r[7], ds = r[8], width = r[9], rows = r[10];
++        uint32_t src = r[11], dst = r[12];
++        uint64_t span = rows ? (uint64_t)(rows - 1) * ss + width : 0;
++        uint64_t out_span = rows ? (uint64_t)(rows - 1) * ds + width : 0;
++        fprintf(stderr, "Z30_EXIF_PROGRAM mode=%x extra=%x mask=%x width=%u rows=%u stride=%u/%u src=%08x dst=%08x\n",
++                r[5], r[6], r[1], width, rows, ss, ds, src, dst);
++        if (r[5] != 0x10 || r[6] || r[1] != 0x11 || !width || !rows ||
++            width > ss || width > ds || width > 65536 || span > 32 * MiB || out_span > 32 * MiB ||
++            !z30_display_ram_range(src, span) || !z30_display_ram_range(dst, out_span) ||
++            ((uint64_t)src < (uint64_t)dst + out_span && (uint64_t)dst < (uint64_t)src + span)) {
++            return false;
++        }
++        g_autofree uint8_t *buf = g_malloc(width);
++        for (unsigned y = 0; y < rows; y++) {
++            cpu_physical_memory_read(src + (hwaddr)y * ss, buf, width);
++            cpu_physical_memory_write(dst + (hwaddr)y * ds, buf, width);
++        }
++        r[4] = 2;
++        r[2] |= 1;
++        fprintf(stderr, "Z30_EXIF_TRANSFER src=%08x dst=%08x bytes=%u irq=104\n",
++                src, dst, width * rows);
++        qemu_set_irq(qdev_get_gpio_in(DEVICE(s->priv), 104 - 32), 1);
++        return true;
++    }
++    if (off == 4) {
++        r[1] = *value;
++        qemu_set_irq(qdev_get_gpio_in(DEVICE(s->priv), 104 - 32), !!(r[2] & r[1]));
++        return true;
++    }
++    if (off >= 0x14 && off <= 0x30) {
++        r[off / 4] = *value;
++        return true;
++    }
++    return false;
++}
++
+ static uint64_t z30_unknown_read(void *opaque, hwaddr addr, unsigned size)
+ {
+     Z30LabState *s = opaque;
+@@ -4367,6 +4428,7 @@
+         z30_mmio_trace(addr, size, false, 0);
+         return 0;
+     }
++    if (z30_cover_copy_access(s, addr, size, false, &fill_value)) { return fill_value; }
+     if (z30_copy_access(s, addr, size, false, &fill_value)) { return fill_value; }
+     if (z30_channel_access(s, addr, size, false, &fill_value)) { return fill_value; }
+     if (z30_panel_access(s, addr, size, false, &fill_value)) { return fill_value; }
+@@ -4683,6 +4745,7 @@
+     int index = z30_early_index(addr);
+     if (z30_peripheral_dma_access(s, addr, size, true, &value)) { return; }
+     if (z30_i2c_access(s, addr, size, true, &value)) { return; }
++    if (z30_cover_copy_access(s, addr, size, true, &value)) { return; }
+     if (z30_copy_access(s, addr, size, true, &value)) { return; }
+     if (z30_channel_access(s, addr, size, true, &value)) { return; }
+     if (z30_panel_access(s, addr, size, true, &value)) { return; }

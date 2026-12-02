@@ -539,7 +539,8 @@ def verify_encoded_cover(remote, events, full_size, output):
                 sha256=hashlib.sha256(data).hexdigest(), component_errors=errors)
 
 
-def inspect_save_input(session, reference, target, *, check_preview=False, check_thumbnail=False, check_jpeg=False):
+def inspect_save_input(session, reference, target, *, check_preview=False, check_thumbnail=False, check_jpeg=False,
+                       finish_save=False):
     """Check the saved frame at submission and through the requested preview or thumbnail transfer."""
     import av
 
@@ -643,7 +644,7 @@ def inspect_save_input(session, reference, target, *, check_preview=False, check
                 source.update(y=y, uv=uv, address=dst)
                 if check_jpeg and tag == b'TRANSFER path=0':
                     full_size.update(source)
-        elif pc == 0x101a04b8 and check_jpeg and len(verified) == len(sequence):
+        elif pc == 0x101a04b8 and check_jpeg and not encoded and len(verified) == len(sequence):
             with (session.out / 'devices.log').open('rb') as log:
                 log.seek(save_start)
                 events = log.read()
@@ -666,7 +667,8 @@ def inspect_save_input(session, reference, target, *, check_preview=False, check
                         raise ValueError('C1.20 did not receive the byte counts for this JPEG retry')
                     retries.append(dict(produced=produced, stored=stored))
                 encoded['over_limit_attempts'] = retries
-        if accepted and (not check_preview or len(verified) == len(sequence)) and (not check_jpeg or encoded):
+        if (not finish_save and accepted and (not check_preview or len(verified) == len(sequence))
+                and (not check_jpeg or encoded)):
             raise Verified()
         return {}
 
@@ -674,21 +676,27 @@ def inspect_save_input(session, reference, target, *, check_preview=False, check
     if check_jpeg:
         points += (0x101a04b8,)
     try:
-        session.input(0x103ce96e, [0x25b], observe=points, capture=observe, seconds=90)
+        reply = session.input(0x103ce96e, [0x25b], observe=points, capture=observe, seconds=120)
     except Verified:
-        (session.out / 'movie-save-input.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
-        if check_preview:
-            name = 'movie-save-thumbnail.json' if check_thumbnail else 'movie-save-preview.json'
-            (session.out / name).write_text(json.dumps(verified, indent=2), encoding='utf-8')
-        if check_jpeg:
-            encoded.update(reference_frame=target, file_id=result['file_id'])
-            (session.out / 'encoded-cover.json').write_text(json.dumps(encoded, indent=2), encoding='utf-8')
-        return
-    raise ValueError('The Save key returned before the requested image transfers were verified')
+        pass
+    else:
+        if not (finish_save and accepted and encoded and reply['completed'] and
+                int(reply['registers']['r0'], 16) == 0):
+            raise ValueError('The Save key returned before the requested image transfers were verified')
+        # This proves only that the UI call returned. The two-boot card check
+        # verifies the physical file and stock playback in a fresh guest.
+        result['save_key_returned'] = True
+    (session.out / 'movie-save-input.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+    if check_preview:
+        name = 'movie-save-thumbnail.json' if check_thumbnail else 'movie-save-preview.json'
+        (session.out / name).write_text(json.dumps(verified, indent=2), encoding='utf-8')
+    if check_jpeg:
+        encoded.update(reference_frame=target, file_id=result['file_id'])
+        (session.out / 'encoded-cover.json').write_text(json.dumps(encoded, indent=2), encoding='utf-8')
 
 
 def inspect_movie_pause(session, reference, *, step=False, save_input=False, save_preview=False, save_thumbnail=False,
-                        save_jpeg=False):
+                        save_jpeg=False, finish_save=False):
     """Pause with the normal page key and match the player's position to actual LCD pixels."""
     import av
 
@@ -790,17 +798,18 @@ def inspect_movie_pause(session, reference, *, step=False, save_input=False, sav
     (session.out / 'movie-pause.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
     if save_input:
         inspect_save_input(session, reference, first_index + target - 1, check_preview=save_preview,
-                           check_thumbnail=save_thumbnail, check_jpeg=save_jpeg)
+                           check_thumbnail=save_thumbnail, check_jpeg=save_jpeg, finish_save=finish_save)
 
 
 def inspect_avc_input(session, reference, *, check_output=False, check_ready=False, check_batch=False,
                       check_scale=False, check_screen=False, check_clock=False, check_fill=False,
                       check_audio=None, check_advance=False, check_codec_boot=False, check_pcm=False,
                       check_pause=False, check_step=False, check_save_input=False, check_save_preview=False,
-                      check_save_thumbnail=False, check_save_jpeg=False):
+                      check_save_thumbnail=False, check_save_jpeg=False, finish_save=False):
     if check_pause:
         return inspect_movie_pause(session, reference, step=check_step, save_input=check_save_input,
-                                   save_preview=check_save_preview, save_thumbnail=check_save_thumbnail, save_jpeg=check_save_jpeg)
+                                   save_preview=check_save_preview, save_thumbnail=check_save_thumbnail,
+                                   save_jpeg=check_save_jpeg, finish_save=finish_save)
     if check_codec_boot:
         signature = session.remote.memory(0x80180000, 4)
         flags = int.from_bytes(session.remote.memory(0xc18091ec, 4), 'little')
