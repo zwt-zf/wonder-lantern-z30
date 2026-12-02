@@ -1,10 +1,19 @@
 import struct
 import unittest
 
-from tools.verify_avc_playback_input import PlayerBatch, scaled_plane
+from tools.verify_avc_playback_input import PlayerBatch, movie_lcd_samples, scaled_plane
 
 
 class PlayerBatchTests(unittest.TestCase):
+    def test_lcd_samples_use_video_rows_and_interleaved_chroma(self):
+        y_size = 720 * 400
+        frame = bytearray([16]) * y_size + bytearray([128]) * (y_size // 2)
+        frame[24 * 720] = 235
+        frame[y_size + 12 * 720 + 4:y_size + 12 * 720 + 6] = bytes([255, 128])
+        samples = movie_lcd_samples(frame)
+        self.assertEqual(samples[:6], bytes([255, 255, 255, 0, 0, 255]))
+        self.assertEqual(samples[6:], bytes(14400 * 3 - 6))
+
     def test_scaled_plane_uses_pixel_centres_and_skips_stride_padding(self):
         class Plane(bytearray):
             width, height, line_size = 6, 4, 8

@@ -228,10 +228,54 @@ def inspect_movie_scale(session, reference, log_offset, frames):
                   output=[hex(luma_out), hex(chroma_out)], strides=strides,
                   width=720, height=400, sha256=digest.hexdigest())
     (session.out / 'video-scale.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+    return report, pixels
+
+
+def movie_lcd_samples(nv12):
+    """Reference RGB samples in the movie area between the player's controls."""
+    result = bytearray()
+    for y in range(24, 344, 4):
+        for x in range(0, 720, 4):
+            index = 720 * 400 + (y // 2) * 720 + x
+            luma = 298 * max(0, nv12[y * 720 + x] - 16)
+            u, v = nv12[index] - 128, nv12[index + 1] - 128
+            for component in (luma + 409*v, luma - 100*u - 208*v, luma + 516*u):
+                result.append(min(255, max(0, (component + 128) >> 8)))
+    return bytes(result)
+
+
+def inspect_movie_lcd(session, log_offset, scale, pixels):
+    from PIL import Image
+
+    expected = movie_lcd_samples(pixels)
+    luma, chroma = (int(x, 16) for x in scale['output'])
+    descriptor = (f'y={luma:08x} uv={chroma:08x} top=40 height=400 overlay=1').encode()
+    with (session.out / 'devices.log').open('rb') as events:
+        events.seek(log_offset)
+        active = False
+        for attempt in range(16):
+            for line in events:
+                if line.startswith(b'Z30_MOVIE_LCD '):
+                    active = descriptor in line
+            if active:
+                path = session.frame('movie-lcd')
+                with Image.open(path) as screen:
+                    if screen.size != (720, 480):
+                        raise ValueError('Unexpected movie panel dimensions')
+                    rgb = screen.convert('RGB').load()
+                    samples = bytes(c for y in range(64, 384, 4) for x in range(0, 720, 4) for c in rgb[x, y])
+                if samples == expected:
+                    report = dict(frame=scale['frame'], pts=scale['pts'], top=40,
+                                  matched_samples=len(samples) // 3, screenshot=path.name)
+                    (session.out / 'movie-lcd.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+                    return
+            if attempt < 15:
+                session.run_for(0.5)
+    raise ValueError('The composited LCD did not show the verified movie frame')
 
 
 def inspect_avc_input(session, reference, *, check_output=False, check_ready=False, check_batch=False,
-                      check_scale=False):
+                      check_scale=False, check_screen=False):
     log = session.out / 'devices.log'
     offset = log.stat().st_size
     notifications = []
@@ -299,7 +343,9 @@ def inspect_avc_input(session, reference, *, check_output=False, check_ready=Fal
                         result = batch.verify(frames)
                         (session.out / 'avc-player-batch.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
                         if check_scale:
-                            inspect_movie_scale(session, reference, offset, result)
+                            scale, pixels = inspect_movie_scale(session, reference, offset, result)
+                            if check_screen:
+                                inspect_movie_lcd(session, offset, scale, pixels)
                     if check_ready:
                         verify_picture_events(frames, notifications, next_event)
                         (session.out / 'avc-ready.json').write_text(json.dumps(notifications, indent=2), encoding='utf-8')

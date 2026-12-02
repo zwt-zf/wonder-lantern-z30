@@ -1227,6 +1227,8 @@ def main(argv=None):
                    help='Verify the first batch stored by the stock player against decoded picture buffers')
     p.add_argument('--check-movie-scale', action='store_true',
                    help='Compare the 720x400 scaled video picture in guest RAM with the original movie')
+    p.add_argument('--check-movie-screen', action='store_true',
+                   help='Compare the visible video on the composited 720x480 panel with the original movie')
     p.add_argument('--playback-from-liveview', action='store_true',
                    help='Start the stock playback test from the emulator shooting UI fixture instead of My Menu')
     p.add_argument('--prepare-playback-card','--mount-card', action='store_true',
@@ -1282,6 +1284,8 @@ def main(argv=None):
                                 not Path(a.playback_neighbor[1]).is_file()):
         p.error('--playback-neighbor requires a standalone screen comparison and a second local JPEG')
     editor_from_preview = a.photo_editor and a.open_playback_retouch
+    if a.check_movie_screen:
+        a.check_movie_scale = True
     if a.check_movie_scale:
         a.check_avc_batch = True
     if a.check_avc_ready or a.check_avc_batch:
@@ -1450,7 +1454,7 @@ def main(argv=None):
                     raise ValueError('The stock player did not select the requested short film')
                 inspect_avc_input(s, a.avc_input_reference, check_output=a.check_avc_output,
                                   check_ready=a.check_avc_ready, check_batch=a.check_avc_batch,
-                                  check_scale=a.check_movie_scale)
+                                  check_scale=a.check_movie_scale, check_screen=a.check_movie_screen)
             return
         if a.publication_reference:
             from qemu_live_card import verify_publication,verify_menu_change
@@ -1659,7 +1663,7 @@ def main(argv=None):
                         from verify_avc_playback_input import inspect_avc_input
                         inspect_avc_input(s, a.avc_input_reference, check_output=a.check_avc_output,
                                           check_ready=a.check_avc_ready, check_batch=a.check_avc_batch,
-                                          check_scale=a.check_movie_scale)
+                                          check_scale=a.check_movie_scale, check_screen=a.check_movie_screen)
                     if a.start_editor_movie:
                         s.input(0x103ce96e, [0x25b])
                         s.run_for(0.35)

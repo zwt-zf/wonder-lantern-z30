@@ -1,0 +1,64 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -2743,20 +2743,29 @@
+      * completed ISP descriptors; bit8 is retained, not a new pixel plane.
+      * NV12 remains the functional layout hypothesis used by that ISP. */
+     bool nv12 = r[0x200/4] == 0x300004 || r[0x200/4] == 0x300104;
++    /* Movie playback places a 720x400 video plane 40 lines down on
++     * the 720x480 panel. The GUI overlay still covers the entire panel. */
++    unsigned video_height = h;
++    unsigned video_top = 0;
++    if (w == 720 && h == 400 && r[0x200/4] == 0x300104 &&
++        r[0x600/4] == (40u << 16)) {
++        video_top = r[0x600/4] >> 16;
++        h = 480;
++    }
+     bool lcd720 = w == 720 && h == 480;
+     bool z30_preview = r[0x200/4] == 0x300100 && lcd720;
+-    unsigned uvh = nv12 ? h/2 : h;
++    unsigned uvh = nv12 ? video_height / 2 : video_height;
+     if (!(r[0x1200/4] & 1) || !(r[0x110/4] & 1) || (r[0x200/4] != 0x300000 && !nv12 && !z30_preview) ||
+         !((w == 1024 && h == 682) || lcd720) ||
+         ys < w || us < w || ys > 8192 || us > 8192 || (ys & 1) || (us & 1) ||
+-        !z30_gpu_range(ya, (uint64_t)ys*h, false) ||
++        !z30_gpu_range(ya, (uint64_t)ys*video_height, false) ||
+         !z30_gpu_range(ua, (uint64_t)us*uvh, false)) { return; }
+-    g_autofree uint8_t *yp = g_malloc((size_t)ys*h), *up = g_malloc((size_t)us*uvh);
+-    cpu_physical_memory_read(ya, yp, (size_t)ys*h);
++    g_autofree uint8_t *yp = g_malloc((size_t)ys*video_height), *up = g_malloc((size_t)us*uvh);
++    cpu_physical_memory_read(ya, yp, (size_t)ys*video_height);
+     cpu_physical_memory_read(ua, up, (size_t)us*uvh);
+     bool overlay = (r[0x2110/4] & 1) &&
+         (r[0x2200/4] == 0x30006 || (lcd720 && r[0x2200/4] == 0x30016)) &&
+-        r[0x2204/4] == r[0x204/4] && r[0x2400/4] == r[0x204/4] &&
++        r[0x2204/4] == ((h << 16) | w) && r[0x2400/4] == ((h << 16) | w) &&
+         r[0x2500/4] == w*2 && r[0x2540/4] == w &&
+         r[0x2580/4] == 0 && ((r[0x25c0/4] & 1) || lcd720);
+     uint32_t ca = r[0x2440/4], aa = r[0x24c0/4];
+@@ -2809,9 +2818,12 @@
+     for (unsigned y = 0; y < h; y++) {
+         for (unsigned x = 0; x < w; x++) {
+             size_t i = (size_t)y*w+x;
+-            uint8_t pixel[4], top[4];
+-            size_t uvindex = (size_t)(nv12 ? y/2 : y)*us+(x & ~1U);
+-            z30_yuv_rgb(yp[y*ys+x], up[uvindex], up[uvindex+1], pixel);
++            uint8_t pixel[4] = {0}, top[4];
++            if (y >= video_top && y - video_top < video_height) {
++                unsigned row = y - video_top;
++                size_t uvindex = (size_t)(nv12 ? row / 2 : row) * us + (x & ~1U);
++                z30_yuv_rgb(yp[row * ys + x], up[uvindex], up[uvindex + 1], pixel);
++            }
+             if (overlay) {
+                 z30_gpu_pixel_read(cp, ap, 0x107, false, i, top);
+                 for (unsigned c = 0; c < 3; c++) {
+@@ -2848,6 +2860,10 @@
+     uint32_t descriptor[] = { ya, ua, w, h, ys, us, r[0x200/4], ca, aa, overlay };
+     bool changed = memcmp(descriptor, s->lcd_logged_descriptor, sizeof(descriptor)) != 0;
+     if (!(s->lcd_frames++ % 30) || changed) {
++        if (video_top) {
++            fprintf(stderr, "Z30_MOVIE_LCD frame=%u y=%08x uv=%08x top=%u height=%u overlay=%u\n",
++                    s->lcd_frames, ya, ua, video_top, video_height, overlay);
++        }
+         memcpy(s->lcd_logged_descriptor, descriptor, sizeof(descriptor));
+         fprintf(stderr, "Z30_LCD_SCANOUT frame=%u y=0x%08x uv=0x%08x overlay=%u color=0x%08x alpha=0x%08x size=%ux%u input=%s y_stride=%u uv_stride=%u overlay_format=YYUV422A bit_accurate=0\n",
+                 s->lcd_frames, ya, ua, overlay, ca, aa, w, h, nv12 ? "NV12" : "NV16", ys, us);
