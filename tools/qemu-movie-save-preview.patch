@@ -1,0 +1,154 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -112,6 +112,8 @@
+     bool jpeg_pixel_test;
+     bool playback_scale_test;
+     bool playback_scale_armed;
++    unsigned cover_unit[2];
++    bool cover_preview_armed;
+     unsigned movie_scale_stage;
+     bool jpeg_transfer_rows_test;
+     bool jpeg_reset_busy;
+@@ -1826,6 +1828,11 @@
+         }
+         if (addr == 0x2010002c && *value < 16) {
+             s->image_transfer_selected = *value;
++            if (*value == 2 || *value == 4) {
++                s->cover_unit[(*value - 2) / 2] = 0;
++            } else if (*value == 6) {
++                s->cover_preview_armed = false;
++            }
+             z30_mmio_trace(addr, size, true, *value);
+             return true;
+         }
+@@ -4251,10 +4258,11 @@
+ 
+ /* Photo playback uses NV16 planes and movie playback uses NV12.
+  * Approximate its downsampling with nearest-neighbour pixel centres. */
+-static bool z30_playback_scale(Z30LabState *s, bool movie)
+-{
+-    const uint32_t *src = s->image_transfer_config[movie ? 8 : 1];
+-    const uint32_t *dst = s->image_transfer_config[movie ? 1 : 2];
++static bool z30_playback_scale(Z30LabState *s, unsigned source, unsigned dest, uint32_t completion)
++{
++    bool movie = source == 8;
++    const uint32_t *src = s->image_transfer_config[source];
++    const uint32_t *dst = s->image_transfer_config[dest];
+     unsigned sw = src[8] & 0xffff, sh = src[8] >> 16;
+     unsigned dw = dst[8] & 0xffff, dh = dst[8] >> 16;
+ 
+@@ -4298,7 +4306,7 @@
+         fprintf(stderr, "Z30_MOVIE_SCALE y=%08x uv=%08x out_y=%08x out_uv=%08x stride=%u/%u\n",
+                 src[9], src[10], dst[9], dst[10], dst[4], dst[5]);
+     }
+-    s->engine_regs[7] |= movie ? 0x30 : 0x10;
++    s->engine_regs[7] |= completion;
+     z30_engine_irq(s);
+     return true;
+ }
+@@ -4329,14 +4337,93 @@
+         return true;
+     }
+     s->movie_scale_stage = 0;
+-    return z30_playback_scale(s, true);
+-}
++    return z30_playback_scale(s, 8, 1, 0x30);
++}
++
++/* Full-size image transfers programmed by Save current frame. The first
++ * surface has subsampled chroma. Both downstream surfaces have 4:2:2 rows. */
++static bool z30_cover_stage(Z30LabState *s, hwaddr addr)
++{
++    static const uint32_t stages[][3] = {
++        { 0x201009c0, 0x20100a00, 0x20100900 },
++        { 0x201009e0, 0x20100a20, 0x20100ac0 },
++    };
++    const unsigned width = 1920, height = 1080;
++    const uint32_t *full = s->image_transfer_config[5];
++    const uint32_t *small = s->image_transfer_config[6];
++    if (s->image_transfer_selected == 6 && full[0] == 0x09000001 && small[0] == full[0] &&
++        full[1] == 0x10000 && small[1] == full[1] &&
++        full[8] == ((1080u << 16) | 1920) && small[8] == ((360u << 16) | 640)) {
++        if (addr == 0x20100ba0) {
++            s->cover_preview_armed = true;
++            return true;
++        }
++        if (addr == 0x201008a0 && s->cover_preview_armed) {
++            s->cover_preview_armed = false;
++            if (z30_playback_scale(s, 5, 6, 0x80)) {
++                fprintf(stderr, "Z30_COVER_PREVIEW y=%08x uv=%08x out_y=%08x out_uv=%08x\n",
++                        full[9], full[10], small[9], small[10]);
++                return true;
++            }
++        }
++    }
++    for (unsigned path = 0; path < ARRAY_SIZE(stages); path++) {
++        const uint32_t *src = s->image_transfer_config[1 + 2 * path];
++        const uint32_t *dst = s->image_transfer_config[2 + 2 * path];
++        if (s->image_transfer_selected != 2 + 2 * path ||
++            src[0] != (path ? 0x09000001 : 0x09000201) || dst[0] != 0x09000001 ||
++            src[1] || src[2] != 0x00800000 || src[3] != 0x80 || dst[1] != 0x10000 ||
++            src[8] != ((height << 16) | width) || dst[8] != src[8] ||
++            src[4] != width || src[5] != width || dst[4] != width || dst[5] != width) {
++            continue;
++        }
++        if (addr == stages[path][0]) {
++            s->cover_unit[path] = 1;
++            return true;
++        }
++        if (addr == stages[path][1] && s->cover_unit[path] == 1) {
++            s->cover_unit[path] = 2;
++            return true;
++        }
++        if (addr != stages[path][2] || s->cover_unit[path] != 2) {
++            continue;
++        }
++        s->cover_unit[path] = 0;
++        unsigned plane_size = width * height;
++        unsigned chroma_size = path ? plane_size : plane_size / 2;
++        if (!z30_display_ram_range(src[9], plane_size) || !z30_display_ram_range(src[10], chroma_size) ||
++            !z30_display_ram_range(dst[9], plane_size) || !z30_display_ram_range(dst[10], plane_size) ||
++            ((uint64_t)dst[9] < (uint64_t)dst[10] + plane_size &&
++             (uint64_t)dst[10] < (uint64_t)dst[9] + plane_size)) {
++            return false;
++        }
++        g_autofree uint8_t *luma = g_malloc(plane_size);
++        g_autofree uint8_t *chroma = g_malloc(chroma_size);
++        cpu_physical_memory_read(src[9], luma, plane_size);
++        cpu_physical_memory_read(src[10], chroma, chroma_size);
++        cpu_physical_memory_write(dst[9], luma, plane_size);
++        if (path) {
++            cpu_physical_memory_write(dst[10], chroma, plane_size);
++        } else {
++            for (unsigned row = 0; row < height; row++) {
++                cpu_physical_memory_write(dst[10] + row * width, chroma + (row / 2) * width, width);
++            }
++        }
++        fprintf(stderr, "Z30_COVER_TRANSFER path=%u y=%08x uv=%08x out_y=%08x out_uv=%08x\n",
++                path, src[9], src[10], dst[9], dst[10]);
++        s->engine_regs[7] |= 0x20u << path;
++        z30_engine_irq(s);
++        return true;
++    }
++    return false;
++}
++
+ 
+ static void z30_unknown_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+ {
+     Z30LabState *s = opaque;
+     if (s->playback_scale_test && size == 4 && value == 1) {
+-        if (z30_movie_scale_stage(s, addr)) {
++        if (z30_cover_stage(s, addr) || z30_movie_scale_stage(s, addr)) {
+             return;
+         }
+         if (addr == 0x201009c0) {
+@@ -4345,7 +4432,7 @@
+         }
+         if (addr == 0x201008a0 && s->playback_scale_armed) {
+             s->playback_scale_armed = false;
+-            if (z30_playback_scale(s, false)) {
++            if (z30_playback_scale(s, 1, 2, 0x10)) {
+                 return;
+             }
+         }
