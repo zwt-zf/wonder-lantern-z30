@@ -259,7 +259,12 @@ def screen_movie_samples(path):
         return bytes(c for y in range(64, 384, 4) for x in range(0, 720, 4) for c in rgb[x, y])
 
 
+MOVIE_PANEL = re.compile(rb'Z30_MOVIE_PANEL name=(movie-panel-\d{2}\.ppm) y=([0-9a-f]{8}) uv=([0-9a-f]{8})\n')
+
+
 def inspect_movie_lcd(session, log_offset, scale, pixels):
+    from PIL import Image
+
     expected = movie_lcd_samples(pixels)
     luma, chroma = (int(x, 16) for x in scale['output'])
     descriptor = (f'y={luma:08x} uv={chroma:08x} top=40 height=400 overlay=1').encode()
@@ -267,17 +272,27 @@ def inspect_movie_lcd(session, log_offset, scale, pixels):
         events.seek(log_offset)
         active = False
         for attempt in range(16):
+            path = None
             for line in events:
                 if line.startswith(b'Z30_MOVIE_LCD '):
                     active = descriptor in line
-            if active:
-                path = session.frame('movie-lcd')
-                samples = screen_movie_samples(path)
-                if samples == expected:
-                    report = dict(frame=scale['frame'], pts=scale['pts'], top=40,
-                                  matched_samples=len(samples) // 3, screenshot=path.name)
-                    (session.out / 'movie-lcd.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
-                    return
+                panel = MOVIE_PANEL.fullmatch(line)
+                if panel and (int(panel[2], 16), int(panel[3], 16)) == (luma, chroma):
+                    recorded = session.graphics / panel[1].decode('ascii')
+                    if screen_movie_samples(recorded) == expected:
+                        path = session.out / 'movie-lcd.png'
+                        with Image.open(recorded) as capture:
+                            capture.save(path)
+                        break
+            if path is None and active:
+                live = session.frame('movie-lcd')
+                if screen_movie_samples(live) == expected:
+                    path = live
+            if path is not None:
+                report = dict(frame=scale['frame'], pts=scale['pts'], top=40,
+                              matched_samples=len(expected) // 3, screenshot=path.name)
+                (session.out / 'movie-lcd.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+                return
             if attempt < 15:
                 session.run_for(0.5)
     raise ValueError('The composited LCD did not show the verified movie frame')
@@ -406,8 +421,8 @@ def inspect_movie_audio_input(session, reference, offset, required_groups):
     raise ValueError(f'Found {len(groups)} of {required_groups} consecutive native AAC transfers during playback startup')
 
 
-def inspect_movie_advance(session, reference, first_frame):
-    """Require a later reference picture on the LCD after the verified startup picture."""
+def inspect_movie_advance(session, reference, start_offset):
+    """Require two ordered reference pictures on the LCD, even if startup was behind an overlay."""
     import av
 
     timeline = {}
@@ -417,16 +432,30 @@ def inspect_movie_advance(session, reference, first_frame):
             timeline.setdefault(hashlib.sha256(samples).digest(), []).append(ordinal)
 
     observations = []
-    report = dict(first_frame=first_frame, advanced=False, observations=observations)
-    for index in range(24):
-        session.run_for(0.15)
-        path = session.frame(f'movie-advance-{index:02d}')
+    report = dict(first_visible_candidates=[], advanced=False, observations=observations)
+    def compare(path):
         matches = timeline.get(hashlib.sha256(screen_movie_samples(path)).digest(), [])
-        observations.append(dict(screenshot=path.name, reference_frames=matches))
-        # Identical scenes may occur several times, including before playback started.
-        if matches and matches[0] > first_frame:
-            report['advanced'] = True
-            break
+        observations.append(dict(screenshot=str(path.relative_to(session.out)), reference_frames=matches))
+        if not matches:
+            return False
+        first = report['first_visible_candidates']
+        if not first:
+            report['first_visible_candidates'] = matches
+            return False
+        # A repeated scene must not count as progress if both scans could show the same frame.
+        return matches[0] > first[-1]
+
+    with (session.out / 'devices.log').open('rb') as events:
+        events.seek(start_offset)
+        for index in range(24):
+            session.run_for(0.15)
+            for line in events:
+                panel = MOVIE_PANEL.fullmatch(line)
+                if panel and compare(session.graphics / panel[1].decode('ascii')):
+                    report['advanced'] = True
+            if report['advanced'] or compare(session.frame(f'movie-advance-{index:02d}')):
+                report['advanced'] = True
+                break
     (session.out / 'movie-advance.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
     if not report['advanced']:
         raise ValueError('No later reference picture was observed on the movie panel')
@@ -572,13 +601,13 @@ def inspect_avc_input(session, reference, *, check_output=False, check_ready=Fal
                 (session.out / 'movie-clock.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
                 if check_audio:
                     inspect_movie_audio_input(session, reference, offset, check_audio)
-            if check_advance:
-                inspect_movie_advance(session, reference, scale['frame'])
             if check_pcm:
                 while len(pcm_groups) < 2:
                     session.run_to(pcm_done, seconds=30)
                     picture_event(session.remote, session.remote.registers())
                 verify_movie_audio_groups(session, reference, pcm_groups)
+            if check_advance:
+                inspect_movie_advance(session, reference, offset)
     if check_ready:
         verify_picture_events(frames, notifications, next_event)
         (session.out / 'avc-ready.json').write_text(json.dumps(notifications, indent=2), encoding='utf-8')

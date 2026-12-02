@@ -1232,7 +1232,7 @@ def main(argv=None):
     p.add_argument('--check-movie-clock', action='store_true',
                    help='Verify that native timer notifications release the movie player startup wait')
     p.add_argument('--check-movie-advance', action='store_true',
-                   help='Require a visible later frame from the reference short film after the startup frame')
+                   help='Require two distinct, ordered reference pictures on the movie panel')
     p.add_argument('--check-movie-codec-boot', action='store_true',
                    help='Model the audio processor boot response and verify that C1.20 accepted it')
     p.add_argument('--check-movie-audio-output', action='store_true',
@@ -1298,9 +1298,7 @@ def main(argv=None):
     editor_from_preview = a.photo_editor and a.open_playback_retouch
     if a.check_movie_audio_output:
         a.check_movie_codec_boot = True
-    if a.check_movie_advance:
-        a.check_movie_screen = a.check_movie_clock = True
-    if a.check_movie_buffer_fill or a.check_movie_audio_input or a.check_movie_codec_boot:
+    if a.check_movie_buffer_fill or a.check_movie_audio_input or a.check_movie_codec_boot or a.check_movie_advance:
         a.check_movie_clock = True
     if a.check_movie_screen or a.check_movie_clock:
         a.check_movie_scale = True
@@ -1385,6 +1383,8 @@ def main(argv=None):
             device_options['Z30_MOVIE_CODEC_TEST'] = '1'
         if a.check_movie_audio_output:
             device_options['Z30_MOVIE_AUDIO_TEST'] = '1'
+        if a.check_movie_advance:
+            device_options['Z30_MOVIE_ADVANCE_TEST'] = '1'
     if a.assisted_capture_start:
         # The no-lens sensor peer and timing inputs from the emulator's capture_start.py.
         device_options = {name: '1' for name in (

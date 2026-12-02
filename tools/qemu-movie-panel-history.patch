@@ -1,0 +1,47 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -143,6 +143,9 @@
+     bool movie_clock_test;
+     bool movie_codec_test;
+     bool movie_audio_test;
++    bool movie_panel_test;
++    unsigned movie_history_count, movie_source_scans;
++    uint32_t movie_history_luma;
+     bool movie_codec_online;
+     bool movie_codec_reply;
+     uint32_t codec_result[9];
+@@ -2886,7 +2889,25 @@
+                 g_string_append_len(ppm,rgb,3);
+             }
+         }
+-        g_file_set_contents(path,ppm->str,ppm->len,NULL); g_string_free(ppm,true);
++        g_file_set_contents(path,ppm->str,ppm->len,NULL);
++        /* Keep actual scanouts that can be replaced before the Play call returns.
++         * The first scan may still show the busy overlay. */
++        if (s->movie_panel_test && video_top && s->movie_history_count < 64) {
++            if (s->movie_history_luma != ya) {
++                s->movie_history_luma = ya;
++                s->movie_source_scans = 0;
++            }
++            unsigned scan = s->movie_source_scans++;
++            if (scan < 3 || scan == 5 || scan == 15 || scan == 30) {
++                g_autofree char *name = g_strdup_printf("movie-panel-%02u.ppm", s->movie_history_count);
++                g_autofree char *history = g_build_filename(frame_dir, name, NULL);
++                if (g_file_set_contents(history, ppm->str, ppm->len, NULL)) {
++                    fprintf(stderr, "Z30_MOVIE_PANEL name=%s y=%08x uv=%08x\n", name, ya, ua);
++                    s->movie_history_count++;
++                }
++            }
++        }
++        g_string_free(ppm,true);
+     }
+     /* Functional frame boundary, only after reading validated native buffers.
+      * 102442e4 maps status bit16 to event2, consumed by1023cd6e/display worker.
+@@ -4420,6 +4441,7 @@
+     s->platform_profile = platform_profile;
+     s->driver_fifo_depth = driver_fifo_depth;
+     s->recovery_profile = recovery_profile;
++    s->movie_panel_test = g_strcmp0(getenv("Z30_MOVIE_ADVANCE_TEST"), "1") == 0;
+     s->movie_audio_test = g_strcmp0(getenv("Z30_MOVIE_AUDIO_TEST"), "1") == 0;
+     s->movie_codec_test = g_strcmp0(getenv("Z30_MOVIE_CODEC_TEST"), "1") == 0;
+     s->movie_clock_test = g_strcmp0(getenv("Z30_MOVIE_CLOCK_TEST"), "1") == 0;
