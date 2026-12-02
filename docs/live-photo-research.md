@@ -17,9 +17,11 @@
 
 ### 整机暂停与逐帧选封面的进度
 
+在全分辨率 JPEG 模型后应用 `tools/qemu-movie-save-jpeg-retry.patch`。高细节画面第一次编码超过输出空间时，模型限制实际写入的长度，并通过原厂中断分别报告编码总长和写入量。C 1.20 读取两个数值后自行调整量化表，用同一帧和同一缓冲区重新编码。45 帧对照短片的源片第 6 帧第一次生成 1,546,127 字节，可用 1,348,096 字节。第二次生成 1,328,945 字节，独立解码后的三个分量最大误差分别为 5、4、4（满量程 255），见 `build/research/v40-player-input/verified-jpeg-retry-control/encoded-cover.json`。
+
 在缩略图补丁之后应用 `tools/qemu-movie-save-jpeg.patch`。构建模拟器时启用 `Z30_JPEG_PIXELS` 和 `Z30_JPEG_ENCODE`，为编码器提供 libjpeg 的 `jpeglib.h`、对应配置头及压缩库。在关联实况的回放验收命令上增加 `--check-movie-save-jpeg`，可得到 `encoded-cover.jpg` 与 `encoded-cover.json`。这张 JPEG 来自原厂编码任务指定的模拟相机内存。原厂配置 4:2:2 输入、两张量化表、输出地址与可用空间，模拟器用 libjpeg 执行压缩。验收核对输出 JPEG 内的两张量化表，并用 FFmpeg 独立解码，对比所选帧的全部 4,147,200 个亮度和色度采样。
 
-关联实况第 10 帧生成了 202,546 字节的 1920×1080 JPEG，三分量最大误差均为 3/255。两次独立启动得到相同的文件摘要，报告位于 `build/research/v40-player-input/` 下的 `compressed-linked/encoded-cover.json` 和 `stable-compressed-linked/encoded-cover.json`。在高细节对照短片上，同一组量化设置产生 1,542,669 字节，超过本次模拟的 1,348,096 字节输出上限，模拟器停止写入。后续需验证原厂怎样接收编码长度、处理容量不足和发布新照片。这里的 JPEG 尚未经过机内文件任务添加元数据，也未从模拟卡重新打开。
+关联实况第 10 帧生成了 202,546 字节的 1920×1080 JPEG，三分量最大误差均为 3/255。两次独立启动得到相同的文件摘要，报告位于 `build/research/v40-player-input/` 下的 `compressed-linked/encoded-cover.json` 和 `stable-compressed-linked/encoded-cover.json`。这里的 JPEG 尚未经过机内文件任务添加元数据，也未从模拟卡重新打开。
 
 在 `tools/qemu-movie-save-preview.patch` 后应用 `tools/qemu-movie-save-thumbnail.patch`，使用 `--check-movie-save-thumbnail` 多检查一次缩略图传递。C 1.20 给它提供 640×360 的预览图，输出区域为 160×120。缩放参数中水平和垂直步长相同，垂直起点比水平起点少 60 个源像素。模拟器据此在上下各保留 15 行黑边，中央画面为 160×90。验收从模拟器内存读回完整的亮度和色度两个平面，各 19,200 字节，与所选视频帧推导出的画面及留边逐字节对照。滤波仍采用最近邻近似。
 

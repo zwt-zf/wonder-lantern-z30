@@ -535,7 +535,8 @@ def verify_encoded_cover(remote, events, full_size, output):
                 raise ValueError(f'Compressed cover differs from the selected frame (mean {mean}, peak {peak})')
             errors.append(dict(samples=len(expected), mean_absolute_error=mean, maximum_error=peak))
     output.write_bytes(data)
-    return dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest(), component_errors=errors)
+    return dict(bytes=len(data), destination=hex(int(dest, 16)), capacity=int(limit),
+                sha256=hashlib.sha256(data).hexdigest(), component_errors=errors)
 
 
 def inspect_save_input(session, reference, target, *, check_preview=False, check_thumbnail=False, check_jpeg=False):
@@ -645,7 +646,26 @@ def inspect_save_input(session, reference, target, *, check_preview=False, check
         elif pc == 0x101a04b8 and check_jpeg and len(verified) == len(sequence):
             with (session.out / 'devices.log').open('rb') as log:
                 log.seek(save_start)
-                encoded.update(verify_encoded_cover(remote, log.read(), full_size, session.out / 'encoded-cover.jpg'))
+                events = log.read()
+            # The camera may measure an oversized first encode, then adjust its
+            # quantizers and resubmit the same picture into the same buffer.
+            limited = re.findall(rb'Z30_ENCODE_LIMIT produced=(\d+) stored=(\d+) out=(\w+)', events)
+            if limited and b'Z30_ENCODED_COVER ' not in events:
+                if any(int(produced) <= int(stored) for produced, stored, _ in limited):
+                    raise ValueError('Unexpected JPEG size-limit result')
+                return {}
+            encoded.update(verify_encoded_cover(remote, events, full_size, session.out / 'encoded-cover.jpg'))
+            if limited:
+                reads = re.findall(rb'Z30_ENCODE_RESULT (020|474) (\w+)', events)
+                counts = {(reg, int(value, 16)) for reg, value in reads}
+                retries = []
+                for n, k, a in limited:
+                    produced, stored = int(n), int(k)
+                    if (hex(int(a, 16)) != encoded['destination'] or stored != encoded['capacity'] or
+                            (b'020', produced) not in counts or (b'474', stored) not in counts):
+                        raise ValueError('C1.20 did not receive the byte counts for this JPEG retry')
+                    retries.append(dict(produced=produced, stored=stored))
+                encoded['over_limit_attempts'] = retries
         if accepted and (not check_preview or len(verified) == len(sequence)) and (not check_jpeg or encoded):
             raise Verified()
         return {}

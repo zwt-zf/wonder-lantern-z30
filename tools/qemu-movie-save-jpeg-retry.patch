@@ -1,0 +1,64 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -3888,7 +3888,7 @@
+ 
+ /* First full-resolution encoder job observed in C1.20 Save current frame.
+  * Honor the uploaded quantizers, native 4:2:2 planes and destination limit.
+- * Completion and multi-transfer output are separate hardware operations. */
++ * Report the actual byte counts to the native interrupt handler. */
+ static bool z30_encode_current_frame(Z30LabState *s)
+ {
+     uint32_t *r = s->jpeg_setup_regs;
+@@ -3897,7 +3897,7 @@
+     uint64_t capacity = (uint64_t)r[0x458 / 4] * 512;
+     size_t size = (size_t)w * h;
+     if (r[0] != 0x31 || r[0x10 / 4] != 0x3c || r[0xc / 4] != 0x14 || r[0x14 / 4] != 0 ||
+-        w != 1920 || h != 1080 || r[0x1c / 4] != w || r[0x18 / 4] != h ||
++        (w != 1920 || h != 1080) || r[0x1c / 4] != w || r[0x18 / 4] != h ||
+         stride != w || r[0x414 / 4] != w || capacity > 16 * MiB ||
+         !z30_display_ram_range(ya, size) || !z30_display_ram_range(ca, size) ||
+         !z30_display_ram_range(out, capacity) ||
+@@ -3964,16 +3964,25 @@
+     }
+     jpeg_finish_compress(c);
+     jpeg_destroy_compress(c);
+-    bool fits = writer->length <= capacity;
++    size_t stored = MIN(writer->length, capacity);
++    bool fits = writer->length == stored;
++    cpu_physical_memory_write(out, writer->bytes, stored);
++    /* C1.20 reads the compressed length (020) and transferred length (474)
++     * independently. DMA limit bit 12 lets its quality-selection callback
++     * retry an oversized picture within the original allocation. */
++    r[0x20 / 4] = writer->length;
++    r[0x474 / 4] = stored;
++    r[0x480 / 4] = fits ? 0x0800c000 : 0x0800d000;
++    r[0x2c / 4] = 0x80000000;
+     if (fits) {
+-        cpu_physical_memory_write(out, writer->bytes, writer->length);
+         fprintf(stderr, "Z30_ENCODED_COVER y=%08x uv=%08x output=%08x bytes=%lu capacity=%" PRIu64 "\n",
+                 ya, ca, out, writer->length, capacity);
+     } else {
+-        fprintf(stderr, "Z30_ENCODE_SIZE bytes=%lu capacity=%" PRIu64 "\n", writer->length, capacity);
+-    }
++        fprintf(stderr, "Z30_ENCODE_LIMIT produced=%lu stored=%zu out=%08x\n", writer->length, stored, out);
++    }
++    qemu_set_irq(qdev_get_gpio_in(DEVICE(s->priv), 105 - 32), 1);
+     free(writer->bytes);
+-    return fits;
++    return true;
+ }
+ #endif
+ 
+@@ -4038,6 +4047,12 @@
+     unsigned off = addr - 0x24072000;
+     uint32_t *reg = &s->jpeg_setup_regs[off / 4];
+ #ifdef Z30_JPEG_ENCODE
++    if (s->jpeg_pixel_test && !write && s->jpeg_setup_regs[0] == 0x31 &&
++        (off == 0x20 || off == 0x474)) {
++        *value = *reg;
++        fprintf(stderr, "Z30_ENCODE_RESULT %03x %08x\n", off, *reg);
++        return true;
++    }
+     if (s->jpeg_pixel_test && write && s->jpeg_setup_regs[0] == 0x31 &&
+         ((off >= 0x100 && off < 0x200) || off == 0x0c || off == 0x10 ||
+          off == 0x14 || off == 0x18 || off == 0x1c || off == 0x420 ||
