@@ -1,0 +1,149 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -6,6 +6,10 @@
+ #include "qemu/units.h"
+ #ifdef Z30_JPEG_PIXELS
+ #include <turbojpeg.h>
++#endif
++#ifdef Z30_JPEG_ENCODE
++#include <jpeglib.h>
++#include <setjmp.h>
+ #endif
+ #include "qemu/cutils.h"
+ #include "qemu/error-report.h"
+@@ -3864,6 +3868,115 @@
+ }
+ #endif
+ 
++#ifdef Z30_JPEG_ENCODE
++typedef struct {
++    struct jpeg_compress_struct c;
++    struct jpeg_error_mgr error;
++    jmp_buf jump;
++    unsigned char *bytes;
++    unsigned long length;
++} Z30JpegWriter;
++
++static void z30_jpeg_compress_error(j_common_ptr c)
++{
++    Z30JpegWriter *writer = c->client_data;
++    char message[JMSG_LENGTH_MAX];
++    (*c->err->format_message)(c, message);
++    fprintf(stderr, "Z30_JPEG_ENCODE_ERROR %s\n", message);
++    longjmp(writer->jump, 1);
++}
++
++/* First full-resolution encoder job observed in C1.20 Save current frame.
++ * Honor the uploaded quantizers, native 4:2:2 planes and destination limit.
++ * Completion and multi-transfer output are separate hardware operations. */
++static bool z30_encode_current_frame(Z30LabState *s)
++{
++    uint32_t *r = s->jpeg_setup_regs;
++    unsigned w = r[0x418 / 4], h = r[0x41c / 4], stride = r[0x410 / 4];
++    uint32_t ya = r[0x430 / 4], ca = r[0x434 / 4], out = r[0x440 / 4];
++    uint64_t capacity = (uint64_t)r[0x458 / 4] * 512;
++    size_t size = (size_t)w * h;
++    if (r[0] != 0x31 || r[0x10 / 4] != 0x3c || r[0xc / 4] != 0x14 || r[0x14 / 4] != 0 ||
++        w != 1920 || h != 1080 || r[0x1c / 4] != w || r[0x18 / 4] != h ||
++        stride != w || r[0x414 / 4] != w || capacity > 16 * MiB ||
++        !z30_display_ram_range(ya, size) || !z30_display_ram_range(ca, size) ||
++        !z30_display_ram_range(out, capacity) ||
++        ((uint64_t)out < (uint64_t)ya + size && (uint64_t)ya < (uint64_t)out + capacity) ||
++        ((uint64_t)out < (uint64_t)ca + size && (uint64_t)ca < (uint64_t)out + capacity)) {
++        return false;
++    }
++    g_autofree Z30JpegWriter *writer = g_new0(Z30JpegWriter, 1);
++    g_autofree uint8_t *y = g_malloc(size);
++    g_autofree uint8_t *uv = g_malloc(size);
++    g_autofree uint8_t *u = g_malloc(size / 2);
++    g_autofree uint8_t *v = g_malloc(size / 2);
++    cpu_physical_memory_read(ya, y, size);
++    cpu_physical_memory_read(ca, uv, size);
++    for (size_t i = 0; i < size / 2; i++) {
++        u[i] = uv[2 * i];
++        v[i] = uv[2 * i + 1];
++    }
++    struct jpeg_compress_struct *c = &writer->c;
++    c->err = jpeg_std_error(&writer->error);
++    writer->error.error_exit = z30_jpeg_compress_error;
++    c->client_data = writer;
++    if (setjmp(writer->jump)) {
++        jpeg_destroy_compress(c);
++        free(writer->bytes);
++        return false;
++    }
++    jpeg_create_compress(c);
++    jpeg_mem_dest(c, &writer->bytes, &writer->length);
++    c->image_width = w;
++    c->image_height = h;
++    c->input_components = 3;
++    c->in_color_space = JCS_YCbCr;
++    jpeg_set_defaults(c);
++    c->raw_data_in = TRUE;
++    c->write_JFIF_header = FALSE;
++    c->comp_info[0].h_samp_factor = 2;
++    c->comp_info[0].v_samp_factor = 1;
++    for (unsigned t = 0; t < 2; t++) {
++        unsigned int q[64];
++        for (unsigned i = 0; i < 64; i++) {
++            uint32_t word = r[0x100 / 4 + 16 * t + i / 4];
++            q[i] = (word >> (24 - 8 * (i % 4))) & 0xff;
++            if (!q[i]) {
++                fprintf(stderr, "Z30_ENCODE_ERROR missing quantizer at %u/%u\n", t, i);
++                jpeg_destroy_compress(c);
++                free(writer->bytes);
++                return false;
++            }
++        }
++        jpeg_add_quant_table(c, t, q, 100, TRUE);
++    }
++    jpeg_start_compress(c, TRUE);
++    while (c->next_scanline < h) {
++        JSAMPROW rows[3][DCTSIZE];
++        JSAMPARRAY planes[] = { rows[0], rows[1], rows[2] };
++        for (unsigned j = 0; j < DCTSIZE; j++) {
++            unsigned row = MIN(c->next_scanline + j, h - 1);
++            rows[0][j] = y + (size_t)row * w;
++            rows[1][j] = u + (size_t)row * w / 2;
++            rows[2][j] = v + (size_t)row * w / 2;
++        }
++        jpeg_write_raw_data(c, planes, DCTSIZE);
++    }
++    jpeg_finish_compress(c);
++    jpeg_destroy_compress(c);
++    bool fits = writer->length <= capacity;
++    if (fits) {
++        cpu_physical_memory_write(out, writer->bytes, writer->length);
++        fprintf(stderr, "Z30_ENCODED_COVER y=%08x uv=%08x output=%08x bytes=%lu capacity=%" PRIu64 "\n",
++                ya, ca, out, writer->length, capacity);
++    } else {
++        fprintf(stderr, "Z30_ENCODE_SIZE bytes=%lu capacity=%" PRIu64 "\n", writer->length, capacity);
++    }
++    free(writer->bytes);
++    return fits;
++}
++#endif
++
+ /* C1.20 registers its JPEG handler at IRQ 105. Report source geometry
+  * and sampling before accepting destination size and stride from its ISR. */
+ static bool z30_jpeg_header(Z30LabState *s)
+@@ -3924,6 +4037,19 @@
+     }
+     unsigned off = addr - 0x24072000;
+     uint32_t *reg = &s->jpeg_setup_regs[off / 4];
++#ifdef Z30_JPEG_ENCODE
++    if (s->jpeg_pixel_test && write && s->jpeg_setup_regs[0] == 0x31 &&
++        ((off >= 0x100 && off < 0x200) || off == 0x0c || off == 0x10 ||
++         off == 0x14 || off == 0x18 || off == 0x1c || off == 0x420 ||
++         (off >= 0x4c0 && off <= 0x4d4 && !*value))) {
++        *reg = *value;
++        fprintf(stderr, "Z30_JPEG_ENCODE_SETUP %03x %08x\n", off, (unsigned)*value);
++        return true;
++    }
++    if (s->jpeg_pixel_test && off == 4 && write && *value == 1 && s->jpeg_setup_regs[0] == 0x31) {
++        return z30_encode_current_frame(s);
++    }
++#endif
+     if (s->jpeg_header_test && off == 4 && write && *value == 1) {
+         return z30_jpeg_header(s);
+     }

@@ -494,7 +494,51 @@ def verify_movie_audio_groups(session, reference, groups):
     (session.out / 'movie-audio-output.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
 
 
-def inspect_save_input(session, reference, target, *, check_preview=False, check_thumbnail=False):
+def verify_encoded_cover(remote, events, full_size, output):
+    """Read the encoder destination and compare its decoded planes with the selected cover."""
+    import io
+    import av
+    from PIL import Image, ImageChops
+
+    jobs = re.findall(rb'Z30_ENCODED_COVER y=(\w+) uv=(\w+) output=(\w+) bytes=(\d+) capacity=(\d+)', events)
+    if len(jobs) != 1:
+        raise ValueError('Expected one completed full-size JPEG transfer')
+    ya, ca, dest, size, limit = jobs[0]
+    if ((int(ya, 16), int(ca, 16)) != full_size['address'] or
+            not 0 < int(size) <= int(limit) <= 16 * 1024 * 1024):
+        raise ValueError('JPEG encoder used unexpected buffers')
+    data = remote.memory(int(dest, 16), int(size))
+    if not data.startswith(b'\xff\xd8') or not data.endswith(b'\xff\xd9'):
+        raise ValueError('JPEG markers are missing from encoder output')
+    words = {int(a, 16): bytes.fromhex(b.decode()) for a, b in
+             re.findall(rb'Z30_JPEG_ENCODE_SETUP (1[0-9a-f]{2}) ([0-9a-f]{8})', events)}
+    with Image.open(io.BytesIO(data)) as image:
+        if image.size != (1920, 1080) or image.format != 'JPEG' or sorted(image.quantization) != [0, 1]:
+            raise ValueError('Unexpected full-size cover JPEG dimensions or quantization tables')
+        for t in (0, 1):
+            native = b''.join(words[0x100 + 64*t + i] for i in range(0, 64, 4))
+            if bytes(image.quantization[t]) != native:
+                raise ValueError('JPEG quantization differs from the table uploaded by C1.20')
+    with av.open(io.BytesIO(data), format='mjpeg') as media:
+        frame, = media.decode(video=0)
+        if frame.format.name not in ('yuv422p', 'yuvj422p') or (frame.width, frame.height) != (1920, 1080):
+            raise ValueError('Unexpected full-size cover JPEG pixel format')
+        errors = []
+        for plane, expected in zip(frame.planes, (full_size['y'], full_size['uv'][::2], full_size['uv'][1::2])):
+            pixels = memoryview(plane)
+            raw = b''.join(pixels[y*plane.line_size:y*plane.line_size+plane.width] for y in range(plane.height))
+            dims = (plane.width, plane.height)
+            diff = ImageChops.difference(Image.frombytes('L', dims, raw), Image.frombytes('L', dims, expected))
+            peak = diff.getextrema()[1]
+            mean = sum(i*n for i, n in enumerate(diff.histogram())) / len(expected)
+            if mean >= 2 or peak >= 20:
+                raise ValueError(f'Compressed cover differs from the selected frame (mean {mean}, peak {peak})')
+            errors.append(dict(samples=len(expected), mean_absolute_error=mean, maximum_error=peak))
+    output.write_bytes(data)
+    return dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest(), component_errors=errors)
+
+
+def inspect_save_input(session, reference, target, *, check_preview=False, check_thumbnail=False, check_jpeg=False):
     """Check the saved frame at submission and through the requested preview or thumbnail transfer."""
     import av
 
@@ -525,9 +569,12 @@ def inspect_save_input(session, reference, target, *, check_preview=False, check
 
     result = {}
     source = {}
+    full_size = {}
+    encoded = {}
     verified = []
     accepted = False
     log_position = (session.out / 'devices.log').stat().st_size
+    save_start = log_position
     sequence = [b'TRANSFER path=0', b'TRANSFER path=1', b'PREVIEW']
     if check_thumbnail:
         sequence.append(b'THUMBNAIL')
@@ -593,11 +640,19 @@ def inspect_save_input(session, reference, target, *, check_preview=False, check
                                      luma_sha256=hashlib.sha256(y).hexdigest(),
                                      chroma_sha256=hashlib.sha256(uv).hexdigest()))
                 source.update(y=y, uv=uv, address=dst)
-        if accepted and (not check_preview or len(verified) == len(sequence)):
+                if check_jpeg and tag == b'TRANSFER path=0':
+                    full_size.update(source)
+        elif pc == 0x101a04b8 and check_jpeg and len(verified) == len(sequence):
+            with (session.out / 'devices.log').open('rb') as log:
+                log.seek(save_start)
+                encoded.update(verify_encoded_cover(remote, log.read(), full_size, session.out / 'encoded-cover.jpg'))
+        if accepted and (not check_preview or len(verified) == len(sequence)) and (not check_jpeg or encoded):
             raise Verified()
         return {}
 
     points = (0x1021ef6a, 0x103e7470, 0x101a2b40) if check_preview else (0x1021ef6a, 0x103e7470)
+    if check_jpeg:
+        points += (0x101a04b8,)
     try:
         session.input(0x103ce96e, [0x25b], observe=points, capture=observe, seconds=90)
     except Verified:
@@ -605,11 +660,15 @@ def inspect_save_input(session, reference, target, *, check_preview=False, check
         if check_preview:
             name = 'movie-save-thumbnail.json' if check_thumbnail else 'movie-save-preview.json'
             (session.out / name).write_text(json.dumps(verified, indent=2), encoding='utf-8')
+        if check_jpeg:
+            encoded.update(reference_frame=target, file_id=result['file_id'])
+            (session.out / 'encoded-cover.json').write_text(json.dumps(encoded, indent=2), encoding='utf-8')
         return
     raise ValueError('The Save key returned before the requested image transfers were verified')
 
 
-def inspect_movie_pause(session, reference, *, step=False, save_input=False, save_preview=False, save_thumbnail=False):
+def inspect_movie_pause(session, reference, *, step=False, save_input=False, save_preview=False, save_thumbnail=False,
+                        save_jpeg=False):
     """Pause with the normal page key and match the player's position to actual LCD pixels."""
     import av
 
@@ -675,17 +734,21 @@ def inspect_movie_pause(session, reference, *, step=False, save_input=False, sav
                 keys.append(('left', 0x255, ordinal))
             for direction, key, target in keys:
                 if direction == 'right':
-                    for _ in range(18):
-                        if call(0x1046109a) != 0xc183f85c or call(0x104e6ae0) != target - 1:
-                            raise ValueError('The paused position changed while waiting for the Right key')
-                        # Read the two positions compared by the native Right-key
-                        # predicate, then check the shared playback busy state.
+                    # Poll memory while the guest finishes presenting the paused
+                    # frame. Calling page functions in a tight loop can interrupt
+                    # the same firmware tasks that release these busy flags.
+                    for _ in range(60):
                         current, last = struct.unpack('<2I', session.remote.memory(0xc206a6b4, 8))
-                        if current < last and call(0x1040c796, 0xc183f85c):
+                        worker = int.from_bytes(session.remote.memory(0xc1821afc, 4), 'little')
+                        page_busy = session.remote.memory(0xc183e818, 1)[0]
+                        if current < last and not worker and not page_busy:
                             break
-                        session.run_for(.025)
+                        session.run_for(.08)
                     else:
-                        raise ValueError('The paused player did not enable the Right key')
+                        raise ValueError(f'Right stayed unavailable: position={current}/{last}, '
+                                         f'worker={worker:#x}, page_busy={page_busy:#x}')
+                    if call(0x1046109a) != 0xc183f85c or call(0x104e6ae0) != target - 1:
+                        raise ValueError('The paused position changed while waiting for the Right key')
                 if call(0x103ce96e, key):
                     raise ValueError(f'The paused movie page declined the {direction} key')
                 for attempt in range(24):
@@ -707,17 +770,17 @@ def inspect_movie_pause(session, reference, *, step=False, save_input=False, sav
     (session.out / 'movie-pause.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
     if save_input:
         inspect_save_input(session, reference, first_index + target - 1, check_preview=save_preview,
-                           check_thumbnail=save_thumbnail)
+                           check_thumbnail=save_thumbnail, check_jpeg=save_jpeg)
 
 
 def inspect_avc_input(session, reference, *, check_output=False, check_ready=False, check_batch=False,
                       check_scale=False, check_screen=False, check_clock=False, check_fill=False,
                       check_audio=None, check_advance=False, check_codec_boot=False, check_pcm=False,
                       check_pause=False, check_step=False, check_save_input=False, check_save_preview=False,
-                      check_save_thumbnail=False):
+                      check_save_thumbnail=False, check_save_jpeg=False):
     if check_pause:
         return inspect_movie_pause(session, reference, step=check_step, save_input=check_save_input,
-                                   save_preview=check_save_preview, save_thumbnail=check_save_thumbnail)
+                                   save_preview=check_save_preview, save_thumbnail=check_save_thumbnail, save_jpeg=check_save_jpeg)
     if check_codec_boot:
         signature = session.remote.memory(0x80180000, 4)
         flags = int.from_bytes(session.remote.memory(0xc18091ec, 4), 'little')
