@@ -970,10 +970,17 @@ def observe_card_loader(s, loader, image, stock_size, resident_id, volume):
 def indexed_movie(s,movie_path):
     folder, name = movie_path.split('\\')[-2:]
     movie_id = (int(folder[:3]) << 19) | (int(name[4:8]) << 5) | {'.MP4':6,'.MOV':5}[name[-4:]]
-    lookup = s.input(0x10362026, [movie_id, ('scratch',0)], payload=bytes(36))
+    # The asynchronous card worker can still be indexing a mounted volume.
+    # C 1.20 returns 0x04370084 before it can query the album for a path.
+    for attempt in range(11):
+        lookup = s.input(0x10362026, [movie_id, ('scratch',0)], payload=bytes(36))
+        status = int(lookup['registers']['r0'], 16)
+        if status != 0x04370084 or attempt == 10:
+            break
+        s.run_for(0.5)
     actual = bytes.fromhex(lookup['scratch']['result']).split(b'\0',1)[0]
-    if int(lookup['registers']['r0'],16) != 0x04370080 or actual != movie_path.encode('ascii'):
-        raise ValueError('Test movie was not found in the guest album')
+    if status != 0x04370080 or actual != movie_path.encode('ascii'):
+        raise ValueError(f'Guest album lookup for {movie_path} returned {status:#010x}, path {actual!r}')
     return movie_id
 
 
