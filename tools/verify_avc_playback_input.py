@@ -494,7 +494,70 @@ def verify_movie_audio_groups(session, reference, groups):
     (session.out / 'movie-audio-output.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
 
 
-def inspect_movie_pause(session, reference, *, step=False):
+def inspect_save_input(session, reference, target):
+    """Stop this simulator run when the native still-image worker accepts the selected picture."""
+    import av
+
+    def call(address, *args):
+        return int(session.input(address, list(args))['registers']['r0'], 16)
+
+    def word(address):
+        return int.from_bytes(session.remote.memory(address, 4), 'little')
+
+    edit_page = 0xc183fe34
+    if call(0x103ce96e, 0x251) or call(0x1046109a) != edit_page:
+        raise ValueError('The paused movie did not open its Edit menu')
+    for _ in range(8):
+        cursor, first = struct.unpack('<2H', session.remote.memory(edit_page + 22, 4))
+        row = word(word(edit_page + 40) + 12) + 28 * (first + cursor)
+        if word(row + 24) == 0x24fa:
+            break
+        if call(0x103ce96e, 0x254):
+            raise ValueError('The Edit menu did not move to the next item')
+    else:
+        raise ValueError('Save current frame was not selectable')
+    session.frame('movie-save-menu')
+    with av.open(str(reference)) as movie:
+        expected = next(picture_hash(f) for n, f in enumerate(movie.decode(video=0), 1) if n == target)
+
+    class Accepted(Exception):
+        pass
+
+    result = {}
+    def observe(remote, regs):
+        pc = int(regs['r15'], 16)
+        if pc == 0x1021ef6a:
+            descriptor, file_job = struct.unpack('<2I', remote.memory(int(regs['r0'], 16), 8))
+            parameters = remote.memory(descriptor, 28)
+            width, height = struct.unpack_from('<2H', parameters, 6)
+            luma, chroma = struct.unpack_from('<2I', parameters, 20)
+            if (width, height, chroma - luma) != (1920, 1080, 1920 * 1088):
+                raise ValueError('Unexpected JPEG source dimensions or plane layout')
+            pixels = remote.memory(luma, width * height)
+            uv = remote.memory(chroma, width * height // 2)
+            digest = hashlib.sha256(pixels)
+            digest.update(uv[::2])
+            digest.update(uv[1::2])
+            if digest.hexdigest() != expected:
+                raise ValueError('The full-resolution JPEG input differs from the selected movie frame')
+            result.update(reference_frame=target, width=width, height=height, sha256=expected,
+                          file_id=hex(int.from_bytes(remote.memory(file_job + 24, 4), 'little')))
+        elif pc == 0x103e7470:
+            if not result or not int(regs['r0'], 16):
+                raise ValueError('The player did not accept the verified JPEG submission')
+            raise Accepted()
+        return {}
+
+    try:
+        session.input(0x103ce96e, [0x25b], observe=(0x1021ef6a, 0x103e7470), capture=observe)
+    except Accepted:
+        # This check ends at submission. A later card completion has its own observable result.
+        (session.out / 'movie-save-input.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+        return
+    raise ValueError('The Save key returned without an accepted JPEG submission')
+
+
+def inspect_movie_pause(session, reference, *, step=False, save_input=False):
     """Pause with the normal page key and match the player's position to actual LCD pixels."""
     import av
 
@@ -548,14 +611,17 @@ def inspect_movie_pause(session, reference, *, step=False):
             previous = ordinal if matches else None
         else:
             raise ValueError(f'The paused LCD did not hold the reported reference frame: {observations}')
-        if step:
+        if step or save_input:
             decoded = next(frames, None) if len(expected) <= ordinal + 1 else None
             if decoded is not None:
                 expected.append(hashlib.sha256(movie_lcd_samples(scaled_movie_pixels(decoded[1]))).digest())
             if len(expected) <= ordinal + 1 or expected[ordinal] == expected[ordinal + 1]:
                 raise ValueError('The step test requires a visually distinct next frame')
             moves = []
-            for direction, key, target in [('right', 0x256, ordinal + 1), ('left', 0x255, ordinal)]:
+            keys = [('right', 0x256, ordinal + 1)]
+            if step:
+                keys.append(('left', 0x255, ordinal))
+            for direction, key, target in keys:
                 if call(0x103ce96e, key):
                     raise ValueError(f'The paused movie page declined the {direction} key')
                 for attempt in range(24):
@@ -575,14 +641,16 @@ def inspect_movie_pause(session, reference, *, step=False):
     report = dict(playing_page='0xc183f830', paused_page='0xc183f85c', player_frame=ordinal,
                   reference_frame=first_index + ordinal - 1, observations=observations)
     (session.out / 'movie-pause.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+    if save_input:
+        inspect_save_input(session, reference, first_index + target - 1)
 
 
 def inspect_avc_input(session, reference, *, check_output=False, check_ready=False, check_batch=False,
                       check_scale=False, check_screen=False, check_clock=False, check_fill=False,
                       check_audio=None, check_advance=False, check_codec_boot=False, check_pcm=False,
-                      check_pause=False, check_step=False):
+                      check_pause=False, check_step=False, check_save_input=False):
     if check_pause:
-        return inspect_movie_pause(session, reference, step=check_step)
+        return inspect_movie_pause(session, reference, step=check_step, save_input=check_save_input)
     if check_codec_boot:
         signature = session.remote.memory(0x80180000, 4)
         flags = int.from_bytes(session.remote.memory(0xc18091ec, 4), 'little')
