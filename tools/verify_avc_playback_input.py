@@ -494,9 +494,71 @@ def verify_movie_audio_groups(session, reference, groups):
     (session.out / 'movie-audio-output.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
 
 
+def inspect_movie_pause(session, reference):
+    """Pause with the normal page key and match the player's position to actual LCD pixels."""
+    import av
+
+    def call(address, *args):
+        result = session.input(address, list(args), seconds=45)
+        return int(result['registers']['r0'], 16)
+
+    if call(0x1046109a) != 0xc183f494 or call(0x103ce96e, 0x25b):
+        raise ValueError('The Play key did not open the playing movie page')
+    sent = False
+    for _ in range(24):
+        page = call(0x1046109a)
+        if page == 0xc183f85c and sent:
+            break
+        # Use the same availability predicate as the playing page's Down key.
+        if not sent and page == 0xc183f830 and call(0x1040c796, page):
+            if call(0x103ce96e, 0x254) == 0:
+                sent = True
+                continue
+        session.run_for(.025)
+    else:
+        raise ValueError('The player did not accept Pause and enter the paused movie page')
+    # Let the native player finish presenting the picture selected by the key.
+    observations = []
+    previous = None
+    with av.open(str(reference)) as movie:
+        frames = enumerate(movie.decode(video=0), 1)
+        # As in compare_pictures(), Nikon playback starts on its first IDR.
+        # Some reference movies contain leading B pictures before that image.
+        first = next(((index, picture) for index, picture in frames if picture.key_frame), None)
+        if first is None:
+            raise ValueError('The reference movie has no random-access picture')
+        first_index, picture = first
+        expected = [None, hashlib.sha256(movie_lcd_samples(scaled_movie_pixels(picture))).digest()]
+        for attempt in range(24):
+            session.run_for(.12)
+            ordinal = call(0x104e6ae0)
+            if call(0x1046109a) != 0xc183f85c:
+                raise ValueError('The paused movie page closed while checking the held frame')
+            while len(expected) <= ordinal:
+                decoded = next(frames, None)
+                if decoded is None:
+                    raise ValueError(f'Paused position {ordinal} exceeds the reference movie')
+                samples = movie_lcd_samples(scaled_movie_pixels(decoded[1]))
+                expected.append(hashlib.sha256(samples).digest())
+            path = session.frame(f'movie-pause-{attempt:02d}')
+            matches = expected[ordinal] == hashlib.sha256(screen_movie_samples(path)).digest()
+            observations.append(dict(frame=ordinal, screenshot=path.name, matched=matches))
+            if matches and previous == ordinal:
+                break
+            previous = ordinal if matches else None
+        else:
+            raise ValueError(f'The paused LCD did not hold the reported reference frame: {observations}')
+    report = dict(playing_page='0xc183f830', paused_page='0xc183f85c', player_frame=ordinal,
+                  reference_frame=first_index + ordinal - 1, observations=observations)
+    (session.out / 'movie-pause.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+
+
 def inspect_avc_input(session, reference, *, check_output=False, check_ready=False, check_batch=False,
                       check_scale=False, check_screen=False, check_clock=False, check_fill=False,
-                      check_audio=None, check_advance=False, check_codec_boot=False, check_pcm=False):
+                      check_audio=None, check_advance=False, check_codec_boot=False, check_pcm=False,
+                      check_pause=False):
+    if check_pause:
+        return inspect_movie_pause(session, reference)
     if check_codec_boot:
         signature = session.remote.memory(0x80180000, 4)
         flags = int.from_bytes(session.remote.memory(0xc18091ec, 4), 'little')

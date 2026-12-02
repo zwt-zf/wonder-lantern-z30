@@ -1233,6 +1233,8 @@ def main(argv=None):
                    help='Verify that native timer notifications release the movie player startup wait')
     p.add_argument('--check-movie-advance', action='store_true',
                    help='Require two distinct, ordered reference pictures on the movie panel')
+    p.add_argument('--check-movie-pause', action='store_true',
+                   help='Press Pause immediately after Play and compare the held LCD image with the reported source frame')
     p.add_argument('--check-movie-codec-boot', action='store_true',
                    help='Model the audio processor boot response and verify that C1.20 accepted it')
     p.add_argument('--check-movie-audio-output', action='store_true',
@@ -1296,6 +1298,13 @@ def main(argv=None):
                                 not Path(a.playback_neighbor[1]).is_file()):
         p.error('--playback-neighbor requires a standalone screen comparison and a second local JPEG')
     editor_from_preview = a.photo_editor and a.open_playback_retouch
+    if a.check_movie_pause:
+        if not a.avc_input_reference:
+            p.error('--check-movie-pause needs --avc-input-reference')
+        if any((a.check_avc_output, a.check_avc_ready, a.check_avc_batch, a.check_movie_scale,
+                a.check_movie_screen, a.check_movie_clock, a.check_movie_advance, a.check_movie_codec_boot,
+                a.check_movie_audio_output, a.check_movie_buffer_fill, a.check_movie_audio_input)):
+            p.error('Run the immediate pause test separately from checks that let playback continue')
     if a.check_movie_audio_output:
         a.check_movie_codec_boot = True
     if a.check_movie_buffer_fill or a.check_movie_audio_input or a.check_movie_codec_boot or a.check_movie_advance:
@@ -1371,17 +1380,17 @@ def main(argv=None):
                           'Z30_JPEG_TRANSFER_ROWS_TEST', 'Z30_LCD_SCANOUT_TEST')}
         if a.avc_input_reference:
             device_options['Z30_AVC_PLAYBACK_TEST'] = '1'
-        if a.check_avc_output:
+        if a.check_avc_output or a.check_movie_pause:
             device_options['Z30_AVC_OUTPUT_TEST'] = '1'
-        if a.check_avc_ready or a.check_avc_batch:
+        if a.check_avc_ready or a.check_avc_batch or a.check_movie_pause:
             device_options['Z30_AVC_NOTIFY_TEST'] = '1'
-        if a.check_avc_batch:
+        if a.check_avc_batch or a.check_movie_pause:
             device_options['Z30_AVC_COMMAND_TEST'] = '1'
-        if a.check_movie_clock:
+        if a.check_movie_clock or a.check_movie_pause:
             device_options['Z30_MOVIE_CLOCK_TEST'] = '1'
-        if a.check_movie_codec_boot:
+        if a.check_movie_codec_boot or a.check_movie_pause:
             device_options['Z30_MOVIE_CODEC_TEST'] = '1'
-        if a.check_movie_audio_output:
+        if a.check_movie_audio_output or a.check_movie_pause:
             device_options['Z30_MOVIE_AUDIO_TEST'] = '1'
         if a.check_movie_advance:
             device_options['Z30_MOVIE_ADVANCE_TEST'] = '1'
@@ -1481,7 +1490,8 @@ def main(argv=None):
                                   check_scale=a.check_movie_scale, check_screen=a.check_movie_screen,
                                   check_clock=a.check_movie_clock, check_fill=a.check_movie_buffer_fill,
                                   check_audio=a.check_movie_audio_input, check_advance=a.check_movie_advance,
-                                  check_codec_boot=a.check_movie_codec_boot, check_pcm=a.check_movie_audio_output)
+                                  check_codec_boot=a.check_movie_codec_boot, check_pcm=a.check_movie_audio_output,
+                                  check_pause=a.check_movie_pause)
             return
         if a.publication_reference:
             from qemu_live_card import verify_publication,verify_menu_change
@@ -1693,7 +1703,8 @@ def main(argv=None):
                                           check_scale=a.check_movie_scale, check_screen=a.check_movie_screen,
                                           check_clock=a.check_movie_clock, check_fill=a.check_movie_buffer_fill,
                                           check_audio=a.check_movie_audio_input, check_advance=a.check_movie_advance,
-                                          check_codec_boot=a.check_movie_codec_boot, check_pcm=a.check_movie_audio_output)
+                                          check_codec_boot=a.check_movie_codec_boot, check_pcm=a.check_movie_audio_output,
+                                          check_pause=a.check_movie_pause)
                     if a.start_editor_movie:
                         s.input(0x103ce96e, [0x25b])
                         s.run_for(0.35)
