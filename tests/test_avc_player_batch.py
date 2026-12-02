@@ -1,0 +1,32 @@
+import struct
+import unittest
+
+from tools.verify_avc_playback_input import PlayerBatch
+
+
+class PlayerBatchTests(unittest.TestCase):
+    def test_native_record_reuse_and_order(self):
+        batch = PlayerBatch()
+        record = 0x5000
+        size = 1920 * 1088 * 3 // 2
+        addresses = [0xa3398000, 0xa3695000, 0xa3992000]
+        frames = [dict(address=hex(addr), frame=i) for i, addr in enumerate(addresses, 1)]
+        memory = {0xc1811058: b'\x02'}
+
+        class Remote:
+            def memory(self, addr, count):
+                value = memory[addr]
+                assert len(value) == count
+                return value
+
+        remote = Remote()
+        for luma in addresses:
+            memory[0x1004] = struct.pack('<3I', size, luma, luma + 1920 * 1088)
+            batch.observe(remote, dict(r15=hex(batch.store), r2='1000', r3=hex(record)))
+            memory[record + 0x30] = struct.pack('<I', luma)
+            memory[record + 0x34] = struct.pack('<I', size)
+            batch.observe(remote, dict(r15=hex(batch.stored), r2=hex(record)))
+        batch.observe(remote, dict(r15=hex(batch.finished), r6='3'))
+        self.assertEqual([f['frame'] for f in batch.verify(frames)], [1, 2, 3])
+        with self.assertRaisesRegex(ValueError, 'incorrect picture'):
+            batch.verify(frames[::-1])

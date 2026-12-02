@@ -127,12 +127,71 @@ def verify_picture_events(frames, notifications, next_event):
     raise ValueError('Native playback did not receive all verified pictures')
 
 
-def inspect_avc_input(session, reference, *, check_output=False, check_ready=False):
+class PlayerBatch:
+    """Observe the first nonempty batch that C 1.20 actually stores for playback."""
+    store = 0x10542a80
+    stored = 0x10542aa6
+    finished = 0x10542ab2
+
+    def __init__(self):
+        self.entries = []
+        self.complete = False
+
+    def observe(self, remote, registers):
+        if self.complete:
+            return
+        pc = int(registers['r15'], 16)
+        if pc == self.store:
+            descriptor = int(registers['r2'], 16) + 4
+            size, luma, chroma = struct.unpack('<3I', remote.memory(descriptor, 12))
+            self.entries.append(dict(size=size, luma=hex(luma), chroma=hex(chroma),
+                                     record=int(registers['r3'], 16)))
+        elif pc == self.stored:
+            if not self.entries or self.entries[-1].get('stored'):
+                raise ValueError('Unmatched native playback picture store')
+            entry = self.entries[-1]
+            record = int(registers['r2'], 16)
+            # The player can reuse a record within this batch. Verify each
+            # store before it advances to the next picture.
+            luma = int.from_bytes(remote.memory(entry['record'] + 0x30, 4), 'little')
+            size = int.from_bytes(remote.memory(record + 0x34, 4), 'little')
+            if record != entry['record'] or (luma, size) != (int(entry['luma'], 16), entry['size']):
+                raise ValueError(f'Native playback stored {luma:#x}, {size:#x} for {entry}')
+            entry['stored'] = True
+        elif pc == self.finished:
+            count = int(registers['r6'], 16)
+            if count != len(self.entries) or count > 13:
+                raise ValueError('Incomplete native playback batch')
+            if count:
+                if remote.memory(0xc1811058, 1) != b'\x02':
+                    raise ValueError('Player was outside the picture-consuming state')
+                if not all(entry.get('stored') for entry in self.entries):
+                    raise ValueError('Missing native playback picture store')
+                self.complete = True
+
+    def verify(self, frames):
+        if not self.complete or len(self.entries) > len(frames):
+            raise ValueError('No verified native playback batch')
+        result = []
+        for entry, frame in zip(self.entries, frames):
+            base = int(frame['address'], 16)
+            if (entry['luma'] != frame['address'] or entry['size'] != 1920 * 1088 * 3 // 2
+                    or int(entry['chroma'], 16) != base + 1920 * 1088):
+                raise ValueError('Native playback consumed an incorrect picture')
+            result.append(dict(**frame, player_record=hex(entry['record'])))
+        return result
+
+
+def inspect_avc_input(session, reference, *, check_output=False, check_ready=False, check_batch=False):
     log = session.out / 'devices.log'
     offset = log.stat().st_size
     notifications = []
+    batch = PlayerBatch()
 
     def picture_event(remote, registers):
+        if int(registers['r15'], 16) != 0x1055ec20:
+            batch.observe(remote, registers)
+            return {}
         event = int(registers['r1'], 16)
         kind, size, luma, chroma = struct.unpack('<4I', remote.memory(event, 16))
         if kind & 255 == 2:
@@ -144,7 +203,14 @@ def inspect_avc_input(session, reference, *, check_output=False, check_ready=Fal
         picture_event(session.remote, session.remote.registers())
         session.run_to(0x1055ec28, seconds=5)
 
-    observation = dict(observe=(0x1055ec20,), capture=picture_event) if check_ready else {}
+    points = ((0x1055ec20,) if check_ready else ()) + ((batch.store, batch.stored, batch.finished) if check_batch else ())
+    observation = dict(observe=points, capture=picture_event) if points else {}
+
+    def next_batch():
+        other_points = tuple(point for point in points if point != batch.finished)
+        session.run_to(batch.finished, seconds=15, observe=other_points, capture=picture_event)
+        batch.observe(session.remote, session.remote.registers())
+
     try:
         session.input(0x103ce96e, [0x25b], seconds=45, **observation)
     except RuntimeError:
@@ -178,12 +244,19 @@ def inspect_avc_input(session, reference, *, check_output=False, check_ready=Fal
                 (session.out / 'avc-input.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
                 if check_output:
                     frames = inspect_picture_buffers(session, reference, offset, data)
+                    if check_batch:
+                        if not batch.complete:
+                            next_batch()
+                        result = batch.verify(frames)
+                        (session.out / 'avc-player-batch.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
                     if check_ready:
                         verify_picture_events(frames, notifications, next_event)
                         (session.out / 'avc-ready.json').write_text(json.dumps(notifications, indent=2), encoding='utf-8')
                 return
             if attempt < 30:
-                if check_ready:
+                if check_batch and not batch.complete:
+                    next_batch()
+                elif check_ready:
                     next_event()
                 else:
                     session.run_for(.5)

@@ -1,0 +1,121 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -79,6 +79,9 @@
+ #ifdef Z30_AVC_PIXELS
+     QEMUTimer *avc_picture_timer;
+     bool avc_start_requested;
++    bool avc_command_test;
++    bool avc_command_pending;
++    bool avc_draining;
+     int64_t avc_picture_period;
+     unsigned avc_ready_count;
+     unsigned avc_delivered_count;
+@@ -2326,6 +2329,16 @@
+ static void z30_avc_notify(void *opaque)
+ {
+     Z30LabState *s = opaque;
++    /* IRQ 0x80 releases the native command waiter before the driver
++     * starts the requested decode. IRQ 0x800 reports the picture later. */
++    if (s->avc_command_pending && (s->avc_irq_mask & 0x80) &&
++        !s->avc_irq_status && !s->avc_release_pending) {
++        s->avc_command_pending = false;
++        s->avc_irq_status = 0x80;
++        fprintf(stderr, "Z30_AVC_COMMAND ready\n");
++        qemu_set_irq(qdev_get_gpio_in(DEVICE(s->priv), 110 - 32), 1);
++        return;
++    }
+     if (!s->avc_start_requested || s->avc_delivered_count >= s->avc_ready_count ||
+         !(s->avc_irq_mask & 0x800) ||
+         s->avc_irq_status || s->avc_release_pending) {
+@@ -2340,7 +2353,8 @@
+
+ static void z30_avc_schedule_ready(Z30LabState *s)
+ {
+-    if (s->avc_start_requested && s->avc_delivered_count < s->avc_ready_count &&
++    bool picture_pending = s->avc_start_requested && s->avc_delivered_count < s->avc_ready_count;
++    if ((s->avc_command_pending || picture_pending) &&
+         !s->avc_irq_status && !s->avc_release_pending) {
+         timer_mod(s->avc_picture_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->avc_picture_period);
+     }
+@@ -2348,6 +2362,11 @@
+
+ static void z30_avc_acknowledge(Z30LabState *s, uint32_t bits)
+ {
++    if (s->avc_command_test && (bits & 0x80) && (s->avc_irq_status & 0x80)) {
++        s->avc_irq_status &= ~0x80u;
++        qemu_set_irq(qdev_get_gpio_in(DEVICE(s->priv), 110 - 32), !!s->avc_irq_status);
++        z30_avc_schedule_ready(s);
++    }
+     if (!(bits & 0x800)) {
+         return;
+     }
+@@ -3591,6 +3610,21 @@
+ #ifdef Z30_AVC_PIXELS
+     if (s->avc_output_test) {
+         switch (addr) {
++        case 0x24070c00:
++            /* The stock drain reads one pending picture synchronously and
++             * switches the engine back after consuming its descriptor. */
++            if (s->avc_command_test && value == 0x80) {
++                s->avc_draining = true;
++                s->avc_surface_read = false;
++            } else if (s->avc_draining && value == 0x1000) {
++                if (s->avc_surface_read && s->avc_delivered_count < s->avc_ready_count) {
++                    fprintf(stderr, "Z30_AVC_DRAIN slot=%u\n", s->avc_delivered_count);
++                    s->avc_delivered_count++;
++                }
++                s->avc_draining = false;
++                s->avc_surface_read = false;
++            }
++            break;
+         case 0x24070c24:
+             s->avc_irq_mask = value;
+             if (s->avc_notify_test) {
+@@ -3608,6 +3642,8 @@
+                 timer_del(s->avc_picture_timer);
+                 s->avc_ready_count = 0;
+                 s->avc_start_requested = false;
++                s->avc_command_pending = false;
++                s->avc_draining = false;
+                 s->avc_picture_period = 1000000;
+                 s->avc_retried_slot = false;
+                 s->avc_surface_read = false;
+@@ -3637,7 +3673,11 @@
+             break;
+         case 0x24070454:
+             s->avc_output_armed = (value == 2 && !s->avc_ready_count);
+-            if (s->avc_notify_test && value == 2) {
++            if (s->avc_command_test && (value == 2 || value == 1)) {
++                s->avc_command_pending = true;
++                s->avc_start_requested = (value == 1);
++                z30_avc_schedule_ready(s);
++            } else if (s->avc_notify_test && value == 2) {
+                 s->avc_start_requested = true;
+                 z30_avc_schedule_ready(s);
+             }
+@@ -3692,11 +3732,14 @@
+     int index = z30_early_index(addr);
+     uint64_t fill_value = 0;
+ #ifdef Z30_AVC_PIXELS
+-    if (s->avc_notify_test && size == 4 && (s->avc_irq_status || s->avc_release_pending)) {
++    if (s->avc_notify_test && size == 4 && (s->avc_irq_status || s->avc_release_pending || s->avc_draining)) {
+         uint32_t result;
+         switch (addr) {
+         case 0x24070c28: result = s->avc_irq_status; break;
+-        case 0x24070fc0: result = s->avc_delivered_count; break;
++        case 0x24070fc0:
++            result = s->avc_draining && s->avc_delivered_count >= s->avc_ready_count
++                ? 0x80 : s->avc_delivered_count;
++            break;
+         case 0x24070d08: result = ((1088 / 16 - 1) << 8) | (1920 / 16 - 1); break;
+         case 0x240704d4:
+             result = s->avc_chroma_offset;
+@@ -4123,6 +4166,8 @@
+         s->avc_output_test = g_strcmp0(getenv("Z30_AVC_OUTPUT_TEST"), "1") == 0;
+         s->avc_notify_test = s->avc_output_test &&
+             g_strcmp0(getenv("Z30_AVC_NOTIFY_TEST"), "1") == 0;
++        s->avc_command_test = s->avc_notify_test &&
++            g_strcmp0(getenv("Z30_AVC_COMMAND_TEST"), "1") == 0;
+         if (s->avc_notify_test) {
+             s->avc_picture_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z30_avc_notify, s);
+         }
