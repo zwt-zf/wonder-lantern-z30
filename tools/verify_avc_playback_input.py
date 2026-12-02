@@ -317,24 +317,110 @@ def movie_clock_report(events):
     raise ValueError('Missing stock clock notification, queue completion or player return')
 
 
+def read_first_transfer(session, reference, offset, check_output):
+    with (session.out / 'devices.log').open('rb') as events:
+        events.seek(offset)
+        base = capacity = None
+        for line in events:
+            setup = re.search(rb'Z30_AVC_SETUP W 240704(90|94) ([0-9a-f]{8})', line)
+            if setup:
+                if setup[1] == b'90':
+                    base = int(setup[2], 16)
+                    capacity = None
+                else:
+                    capacity = int(setup[2], 16)
+            copy = re.search(rb'Z30_COPY_COMPLETE ch=\d+ src=0x[0-9a-f]+ dst=0x([0-9a-f]+) len=0x([0-9a-f]+)', line)
+            if not copy or base is None or not capacity:
+                continue
+            destination, count = (int(x, 16) for x in copy.groups())
+            used = destination + count - base
+            if not (base <= destination < base + 4096 and 0 < count and used <= capacity):
+                continue
+            # This check uses just the beginning of the first transfer.
+            data = session.remote.memory(base, min(used, 8 * 1024 * 1024))
+            result = compare_pictures(data, reference)
+            result.update(ring=hex(base), transfer_bytes=count, inspected_bytes=len(data))
+            (session.out / 'avc-input.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+            return inspect_picture_buffers(session, reference, offset, data) if check_output else []
+    return None
+
+
+def inspect_movie_audio_input(session, reference, offset, required_groups):
+    """Match native audio transfers after the poster frame with consecutive AAC packets."""
+    import av
+
+    packets = []
+    with av.open(str(reference)) as movie:
+        if not movie.streams.audio or movie.streams.audio[0].codec_context.name != 'aac':
+            raise ValueError('Expected a movie with an AAC audio track')
+        for packet in movie.demux(movie.streams.audio[0]):
+            if packet.size and packet.pts is not None and packet.pts >= 0:
+                packets.append((packet.pts, bytes(packet)))
+                if len(packets) == 512:
+                    break
+    setup = b'Z30_AVC_SETUP W 24070490 '
+    transfer = re.compile(rb'Z30_COPY_COMPLETE ch=1 src=0x[0-9a-f]+ dst=0x([0-9a-f]+) len=0x([0-9a-f]+)')
+    phase = 0
+    groups = []
+    index = 0
+    with (session.out / 'devices.log').open('rb') as events:
+        events.seek(offset)
+        for attempt in range(21):
+            for line in events:
+                if line.startswith(setup):
+                    phase += 1
+                match = transfer.match(line) if phase == 2 else None
+                if not match or index >= len(packets):
+                    continue
+                address, size = (int(x, 16) for x in match.groups())
+                first_packet = packets[index][1]
+                if not len(first_packet) <= size <= 1024 * 1024:
+                    continue
+                if session.remote.memory(address, len(first_packet)) != first_packet:
+                    continue
+                data = session.remote.memory(address, size)
+                start, used = index, 0
+                while index < len(packets) and data.startswith(packets[index][1], used):
+                    used += len(packets[index][1])
+                    index += 1
+                if used != size:
+                    raise ValueError('Native AAC transfer differs from the reference at a packet boundary')
+                groups.append(dict(address=hex(address), size=size, packets=index - start,
+                                   first_pts=packets[start][0], last_pts=packets[index - 1][0],
+                                   sha256=hashlib.sha256(data).hexdigest()))
+                if len(groups) == required_groups:
+                    report = dict(packets=index, bytes=sum(g['size'] for g in groups), transfers=groups)
+                    (session.out / 'movie-audio-input.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+                    return
+            if attempt < 20:
+                session.run_for(.5)
+    raise ValueError(f'Found {len(groups)} of {required_groups} consecutive native AAC transfers during playback startup')
+
+
 def inspect_avc_input(session, reference, *, check_output=False, check_ready=False, check_batch=False,
-                      check_scale=False, check_screen=False, check_clock=False, check_fill=False):
+                      check_scale=False, check_screen=False, check_clock=False, check_fill=False, check_audio=None):
     if check_fill:
         check_movie_buffer_fill(session)
     log = session.out / 'devices.log'
     offset = log.stat().st_size
     notifications = []
     batch = PlayerBatch()
+    frames = None
     clock_points = MOVIE_CLOCK_POINTS if check_clock else ()
     clock_events = []
 
     def picture_event(remote, registers):
+        nonlocal frames
         pc = int(registers['r15'], 16)
         if pc in clock_points:
             clock_events.append((pc, int(registers['r0'], 16)))
             return {}
         if pc != 0x1055ec20:
             batch.observe(remote, registers)
+            if batch.complete and frames is None:
+                # Playback can register and overwrite these slots again before
+                # the Play button handler returns. Read them while stopped here.
+                frames = read_first_transfer(session, reference, offset, check_output)
             return {}
         event = int(registers['r1'], 16)
         kind, size, luma, chroma = struct.unpack('<4I', remote.memory(event, 16))
@@ -354,65 +440,48 @@ def inspect_avc_input(session, reference, *, check_output=False, check_ready=Fal
     def next_batch():
         other_points = tuple(point for point in points if point != batch.finished)
         session.run_to(batch.finished, seconds=15, observe=other_points, capture=picture_event)
-        batch.observe(session.remote, session.remote.registers())
+        picture_event(session.remote, session.remote.registers())
 
     try:
-        session.input(0x103ce96e, [0x25b], seconds=45, **observation)
+        # A batch observation reads up to 13 complete 1080p surfaces through
+        # the debugger while the guest is stopped. Allow for that host time.
+        session.input(0x103ce96e, [0x25b], seconds=120 if check_batch else 45, **observation)
     except RuntimeError:
         # The stock playback call can still be waiting for decoded output.
         # Only inspect that stopped call if playback actually submitted data.
         if not session.audit or session.audit[-1].get('completed') is not False:
             raise
-    with log.open('rb') as events:
-        events.seek(offset)
-        base = capacity = None
-        for attempt in range(31):
-            for line in events:
-                setup = re.search(rb'Z30_AVC_SETUP W 240704(90|94) ([0-9a-f]{8})', line)
-                if setup:
-                    if setup[1] == b'90':
-                        base = int(setup[2], 16)
-                        capacity = None
-                    else:
-                        capacity = int(setup[2], 16)
-                copy = re.search(rb'Z30_COPY_COMPLETE ch=\d+ src=0x[0-9a-f]+ dst=0x([0-9a-f]+) len=0x([0-9a-f]+)', line)
-                if not copy or base is None or not capacity:
-                    continue
-                destination, count = (int(x, 16) for x in copy.groups())
-                used = destination + count - base
-                if not (base <= destination < base + 4096 and 0 < count and used <= capacity):
-                    continue
-                # This check uses just the beginning of the first transfer.
-                data = session.remote.memory(base, min(used, 8 * 1024 * 1024))
-                result = compare_pictures(data, reference)
-                result.update(ring=hex(base), transfer_bytes=count, inspected_bytes=len(data))
-                (session.out / 'avc-input.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
-                if check_output:
-                    frames = inspect_picture_buffers(session, reference, offset, data)
-                    if check_batch:
-                        if not batch.complete:
-                            next_batch()
-                        result = batch.verify(frames)
-                        (session.out / 'avc-player-batch.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
-                        if check_scale:
-                            scale, pixels = inspect_movie_scale(session, reference, offset, result)
-                            if check_screen:
-                                inspect_movie_lcd(session, offset, scale, pixels)
-                            if check_clock:
-                                if not any(pc == clock_points[-1] for pc, _ in clock_events):
-                                    session.run_to(clock_points[-1], seconds=20, observe=clock_points[:-1], capture=picture_event)
-                                    picture_event(session.remote, session.remote.registers())
-                                report = movie_clock_report(clock_events)
-                                (session.out / 'movie-clock.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
-                    if check_ready:
-                        verify_picture_events(frames, notifications, next_event)
-                        (session.out / 'avc-ready.json').write_text(json.dumps(notifications, indent=2), encoding='utf-8')
-                return
+    for attempt in range(31):
+        if check_batch:
+            if batch.complete:
+                break
+            next_batch()
+        else:
+            frames = read_first_transfer(session, reference, offset, check_output)
+            if frames is not None:
+                break
             if attempt < 30:
-                if check_batch and not batch.complete:
-                    next_batch()
-                elif check_ready:
+                if check_ready:
                     next_event()
                 else:
                     session.run_for(.5)
-    raise ValueError('The player did not transfer compressed pictures into the configured AVC ring')
+    if frames is None:
+        raise ValueError('The player did not transfer compressed pictures into the configured AVC ring')
+    if check_batch:
+        result = batch.verify(frames)
+        (session.out / 'avc-player-batch.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+        if check_scale:
+            if check_clock and not any(pc == clock_points[-1] for pc, _ in clock_events):
+                session.run_to(clock_points[-1], seconds=30, observe=clock_points[:-1], capture=picture_event)
+                picture_event(session.remote, session.remote.registers())
+            scale, pixels = inspect_movie_scale(session, reference, offset, result)
+            if check_screen:
+                inspect_movie_lcd(session, offset, scale, pixels)
+            if check_clock:
+                report = movie_clock_report(clock_events)
+                (session.out / 'movie-clock.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+                if check_audio:
+                    inspect_movie_audio_input(session, reference, offset, check_audio)
+    if check_ready:
+        verify_picture_events(frames, notifications, next_event)
+        (session.out / 'avc-ready.json').write_text(json.dumps(notifications, indent=2), encoding='utf-8')
