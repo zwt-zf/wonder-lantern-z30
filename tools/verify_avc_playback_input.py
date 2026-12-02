@@ -182,7 +182,56 @@ class PlayerBatch:
         return result
 
 
-def inspect_avc_input(session, reference, *, check_output=False, check_ready=False, check_batch=False):
+def scaled_plane(plane, width, height):
+    """Sample the centres of output pixels from an independently decoded plane."""
+    data = memoryview(plane)
+    columns = [(2 * x + 1) * plane.width // (2 * width) for x in range(width)]
+    rows = [(2 * y + 1) * plane.height // (2 * height) for y in range(height)]
+    return bytes(data[y * plane.line_size + x] for y in rows for x in columns)
+
+
+def inspect_movie_scale(session, reference, log_offset, frames):
+    import av
+
+    record = re.compile(rb'Z30_MOVIE_SCALE y=([0-9a-f]+) uv=([0-9a-f]+) out_y=([0-9a-f]+) '
+                        rb'out_uv=([0-9a-f]+) stride=(\d+)/(\d+)')
+    with (session.out / 'devices.log').open('rb') as events:
+        events.seek(log_offset)
+        for attempt in range(11):
+            writes = record.findall(events.read())
+            if writes:
+                break
+            if attempt < 10:
+                session.run_for(0.5)
+        else:
+            raise ValueError('The player did not submit a scaled video picture')
+    source, chroma, luma_out, chroma_out = (int(x, 16) for x in writes[-1][:4])
+    strides = [int(x) for x in writes[-1][4:]]
+    frame = next((f for f in frames if int(f['address'], 16) == source), None)
+    if frame is None or chroma != source + 1920 * 1088 or not all(720 <= s <= 8192 for s in strides):
+        raise ValueError('Scaler input does not match a verified player picture or output stride')
+    with av.open(str(reference)) as movie:
+        expected = next(f for i, f in enumerate(movie.decode(video=0), 1) if i == frame['frame'])
+        y, u, v = expected.planes
+        uv = bytearray(720 * 200)
+        uv[::2] = scaled_plane(u, 360, 200)
+        uv[1::2] = scaled_plane(v, 360, 200)
+        pixels = scaled_plane(y, 720, 400) + uv
+    digest = hashlib.sha256()
+    for addr, stride, height in zip((luma_out, chroma_out), strides, (400, 200)):
+        plane = session.remote.memory(addr, stride * height)
+        for offset in range(0, len(plane), stride):
+            digest.update(plane[offset:offset + 720])
+    if digest.digest() != hashlib.sha256(pixels).digest():
+        raise ValueError(f"Scaled video pixels differ at reference frame {frame['frame']}")
+    report = dict(frame=frame['frame'], pts=frame['pts'], source=hex(source),
+                  output=[hex(luma_out), hex(chroma_out)], strides=strides,
+                  width=720, height=400, sha256=digest.hexdigest())
+    (session.out / 'video-scale.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+
+
+def inspect_avc_input(session, reference, *, check_output=False, check_ready=False, check_batch=False,
+                      check_scale=False):
     log = session.out / 'devices.log'
     offset = log.stat().st_size
     notifications = []
@@ -249,6 +298,8 @@ def inspect_avc_input(session, reference, *, check_output=False, check_ready=Fal
                             next_batch()
                         result = batch.verify(frames)
                         (session.out / 'avc-player-batch.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+                        if check_scale:
+                            inspect_movie_scale(session, reference, offset, result)
                     if check_ready:
                         verify_picture_events(frames, notifications, next_event)
                         (session.out / 'avc-ready.json').write_text(json.dumps(notifications, indent=2), encoding='utf-8')

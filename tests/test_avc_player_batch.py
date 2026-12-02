@@ -1,10 +1,17 @@
 import struct
 import unittest
 
-from tools.verify_avc_playback_input import PlayerBatch
+from tools.verify_avc_playback_input import PlayerBatch, scaled_plane
 
 
 class PlayerBatchTests(unittest.TestCase):
+    def test_scaled_plane_uses_pixel_centres_and_skips_stride_padding(self):
+        class Plane(bytearray):
+            width, height, line_size = 6, 4, 8
+
+        plane = Plane(range(32))
+        self.assertEqual(scaled_plane(plane, 2, 2), bytes([9, 12, 25, 28]))
+
     def test_native_record_reuse_and_order(self):
         batch = PlayerBatch()
         record = 0x5000

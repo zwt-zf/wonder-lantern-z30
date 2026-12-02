@@ -1,0 +1,126 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -106,6 +106,7 @@
+     bool jpeg_pixel_test;
+     bool playback_scale_test;
+     bool playback_scale_armed;
++    unsigned movie_scale_stage;
+     bool jpeg_transfer_rows_test;
+     bool jpeg_reset_busy;
+     uint32_t jpeg_setup_regs[0x500 / 4];
+@@ -3865,16 +3866,16 @@
+     return 0; /* Shutdown is requested; this is not a validated register value. */
+ }
+
+-/* Still-photo playback submits separate luma and interleaved CbCr planes.
++/* Photo playback uses NV16 planes and movie playback uses NV12.
+  * Approximate its downsampling with nearest-neighbour pixel centres. */
+-static bool z30_playback_scale(Z30LabState *s)
+-{
+-    const uint32_t *src = s->image_transfer_config[1];
+-    const uint32_t *dst = s->image_transfer_config[2];
++static bool z30_playback_scale(Z30LabState *s, bool movie)
++{
++    const uint32_t *src = s->image_transfer_config[movie ? 8 : 1];
++    const uint32_t *dst = s->image_transfer_config[movie ? 1 : 2];
+     unsigned sw = src[8] & 0xffff, sh = src[8] >> 16;
+     unsigned dw = dst[8] & 0xffff, dh = dst[8] >> 16;
+
+-    if (src[0] != 0x09000001 || dst[0] != src[0] ||
++    if (src[0] != (movie ? 0x09000201 : 0x09000001) || dst[0] != src[0] ||
+         src[1] != 0x10000 || dst[1] != src[1] ||
+         !dw || !dh || dw > sw || dh > sh || ((sw | dw) & 1) ||
+         sw > 4096 || sh > 4096) {
+@@ -3882,21 +3883,25 @@
+     }
+     for (unsigned p = 0; p < 2; p++) {
+         unsigned ss = src[4 + p], ds = dst[4 + p];
++        unsigned src_rows = movie && p ? sh / 2 : sh;
++        unsigned dst_rows = movie && p ? dh / 2 : dh;
+         if (ss < sw || ds < dw || ss > 8192 || ds > 8192 ||
+-            !z30_display_ram_range(src[9 + p], (uint64_t)ss * sh) ||
+-            !z30_display_ram_range(dst[9 + p], (uint64_t)ds * dh)) {
++            !z30_display_ram_range(src[9 + p], (uint64_t)ss * src_rows) ||
++            !z30_display_ram_range(dst[9 + p], (uint64_t)ds * dst_rows)) {
+             return false;
+         }
+     }
+     for (unsigned p = 0; p < 2; p++) {
+         unsigned ss = src[4 + p], ds = dst[4 + p];
++        unsigned src_rows = movie && p ? sh / 2 : sh;
++        unsigned dst_rows = movie && p ? dh / 2 : dh;
+         unsigned sample_bytes = p ? 2 : 1;
+-        g_autofree uint8_t *input = g_malloc((size_t)ss * sh);
++        g_autofree uint8_t *input = g_malloc((size_t)ss * src_rows);
+         g_autofree uint8_t *row = g_malloc(dw);
+
+-        cpu_physical_memory_read(src[9 + p], input, (size_t)ss * sh);
+-        for (unsigned y = 0; y < dh; y++) {
+-            unsigned sy = (2 * y + 1) * sh / (2 * dh);
++        cpu_physical_memory_read(src[9 + p], input, (size_t)ss * src_rows);
++        for (unsigned y = 0; y < dst_rows; y++) {
++            unsigned sy = (2 * y + 1) * src_rows / (2 * dst_rows);
+             for (unsigned x = 0; x < dw / sample_bytes; x++) {
+                 unsigned sx = (2 * x + 1) * sw / (2 * dw);
+                 memcpy(row + x * sample_bytes, input + sy * ss + sx * sample_bytes,
+@@ -3906,22 +3911,58 @@
+         }
+     }
+     fprintf(stderr, "Z30_PLAYBACK_SCALE %ux%u -> %ux%u\n", sw, sh, dw, dh);
+-    s->engine_regs[7] |= 0x10;
++    if (movie) {
++        fprintf(stderr, "Z30_MOVIE_SCALE y=%08x uv=%08x out_y=%08x out_uv=%08x stride=%u/%u\n",
++                src[9], src[10], dst[9], dst[10], dst[4], dst[5]);
++    }
++    s->engine_regs[7] |= movie ? 0x30 : 0x10;
+     z30_engine_irq(s);
+     return true;
+ }
+
++/* C1.20 arms the input and output image units in this order for a
++ * 1080p movie. A still-photo submission uses a separate two-unit path. */
++static bool z30_movie_scale_stage(Z30LabState *s, hwaddr addr)
++{
++    static const uint32_t stages[] = {
++        0x201009e0, 0x20100a20, 0x201008c0, 0x201009c0,
++        0x20100a00, 0x201008a0, 0x20100e60,
++    };
++    const uint32_t *src = s->image_transfer_config[8];
++    const uint32_t *dst = s->image_transfer_config[1];
++
++    if (src[0] != 0x09000201 || dst[0] != src[0] ||
++        src[8] != ((1080u << 16) | 1920) || dst[8] != ((400u << 16) | 720)) {
++        s->movie_scale_stage = 0;
++        return false;
++    }
++    if (addr == stages[0]) {
++        s->movie_scale_stage = 0;
++    }
++    if (addr != stages[s->movie_scale_stage]) {
++        return false;
++    }
++    if (++s->movie_scale_stage < ARRAY_SIZE(stages)) {
++        return true;
++    }
++    s->movie_scale_stage = 0;
++    return z30_playback_scale(s, true);
++}
++
+ static void z30_unknown_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+ {
+     Z30LabState *s = opaque;
+     if (s->playback_scale_test && size == 4 && value == 1) {
++        if (z30_movie_scale_stage(s, addr)) {
++            return;
++        }
+         if (addr == 0x201009c0) {
+             s->playback_scale_armed = true;
+             return;
+         }
+         if (addr == 0x201008a0 && s->playback_scale_armed) {
+             s->playback_scale_armed = false;
+-            if (z30_playback_scale(s)) {
++            if (z30_playback_scale(s, false)) {
+                 return;
+             }
+         }
