@@ -21,6 +21,8 @@ C 1.20 在分组三帧的路径中按 2、3、1 的次序请求画面。46 帧�
 
 整机测试从已有封面照片进入 **i → 润饰菜单 → 选择实况封面**，从卡上的关联记录找到原始双声道 46 帧影片。对照独立解码结果，编辑前的照片对应原片第 32 帧，打开短片后屏幕从第 3 帧推进到第 6 帧，原厂播放器交付的两批音频每声道分别为 23,552 和 24,576 个采样。证据位于 `build/research/v40-player-input/matched-linked-motion/` 的 `editor-from-card.json`、`cover-frame.json`、`movie-advance.json` 和 `movie-audio-output.json`。进入时已存在的第 32 帧封面来自组件模拟。整机中暂停、另选并保存仍待验证。
 
+修正现从原厂播放页缓存读取总帧数。使用相同关联文件再次冷启动，屏幕依次匹配第 3、4 帧，两批音频均通过，见 `cached-linked-motion/`。另一次从相同页面检查暂停键时，播放任务已提交事件 `0x04110105`，界面连续五次报告忙，暂停操作尚未通过，见 `matched-linked-keys/pause-key.json`。后续需核对原厂界面怎样消费这条通知并重新接受按键。
+
 ### 整机屏幕已显示尼康实拍短片的后续帧
 
 在音频补丁之后应用 `tools/qemu-movie-panel-history.patch`，同时运行 `--check-movie-audio-output --check-movie-advance`。模拟器保存换入新画面后实际合成的屏幕，并记录顺序。验收程序用独立解码的原片比对每张截图中的 14,400 个像素。等待图标可能遮住最早解码的画面，因此按先后确实看到的两张不同画面判定前进；同一画面重复出现不会通过。单独的 `--check-movie-screen` 仍可专门检验启动帧。
