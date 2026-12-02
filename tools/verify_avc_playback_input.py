@@ -190,6 +190,14 @@ def scaled_plane(plane, width, height):
     return bytes(data[y * plane.line_size + x] for y in rows for x in columns)
 
 
+def scaled_movie_pixels(frame):
+    y, u, v = frame.planes
+    uv = bytearray(720 * 200)
+    uv[::2] = scaled_plane(u, 360, 200)
+    uv[1::2] = scaled_plane(v, 360, 200)
+    return scaled_plane(y, 720, 400) + uv
+
+
 def inspect_movie_scale(session, reference, log_offset, frames):
     import av
 
@@ -212,11 +220,7 @@ def inspect_movie_scale(session, reference, log_offset, frames):
         raise ValueError('Scaler input does not match a verified player picture or output stride')
     with av.open(str(reference)) as movie:
         expected = next(f for i, f in enumerate(movie.decode(video=0), 1) if i == frame['frame'])
-        y, u, v = expected.planes
-        uv = bytearray(720 * 200)
-        uv[::2] = scaled_plane(u, 360, 200)
-        uv[1::2] = scaled_plane(v, 360, 200)
-        pixels = scaled_plane(y, 720, 400) + uv
+        pixels = scaled_movie_pixels(expected)
     digest = hashlib.sha256()
     for addr, stride, height in zip((luma_out, chroma_out), strides, (400, 200)):
         plane = session.remote.memory(addr, stride * height)
@@ -244,9 +248,17 @@ def movie_lcd_samples(nv12):
     return bytes(result)
 
 
-def inspect_movie_lcd(session, log_offset, scale, pixels):
+def screen_movie_samples(path):
     from PIL import Image
 
+    with Image.open(path) as screen:
+        if screen.size != (720, 480):
+            raise ValueError('Unexpected movie panel dimensions')
+        rgb = screen.convert('RGB').load()
+        return bytes(c for y in range(64, 384, 4) for x in range(0, 720, 4) for c in rgb[x, y])
+
+
+def inspect_movie_lcd(session, log_offset, scale, pixels):
     expected = movie_lcd_samples(pixels)
     luma, chroma = (int(x, 16) for x in scale['output'])
     descriptor = (f'y={luma:08x} uv={chroma:08x} top=40 height=400 overlay=1').encode()
@@ -259,11 +271,7 @@ def inspect_movie_lcd(session, log_offset, scale, pixels):
                     active = descriptor in line
             if active:
                 path = session.frame('movie-lcd')
-                with Image.open(path) as screen:
-                    if screen.size != (720, 480):
-                        raise ValueError('Unexpected movie panel dimensions')
-                    rgb = screen.convert('RGB').load()
-                    samples = bytes(c for y in range(64, 384, 4) for x in range(0, 720, 4) for c in rgb[x, y])
+                samples = screen_movie_samples(path)
                 if samples == expected:
                     report = dict(frame=scale['frame'], pts=scale['pts'], top=40,
                                   matched_samples=len(samples) // 3, screenshot=path.name)
@@ -397,8 +405,35 @@ def inspect_movie_audio_input(session, reference, offset, required_groups):
     raise ValueError(f'Found {len(groups)} of {required_groups} consecutive native AAC transfers during playback startup')
 
 
+def inspect_movie_advance(session, reference, first_frame):
+    """Require a later reference picture on the LCD after the verified startup picture."""
+    import av
+
+    timeline = {}
+    with av.open(str(reference)) as movie:
+        for ordinal, picture in enumerate(movie.decode(video=0), 1):
+            samples = movie_lcd_samples(scaled_movie_pixels(picture))
+            timeline.setdefault(hashlib.sha256(samples).digest(), []).append(ordinal)
+
+    observations = []
+    report = dict(first_frame=first_frame, advanced=False, observations=observations)
+    for index in range(24):
+        session.run_for(0.15)
+        path = session.frame(f'movie-advance-{index:02d}')
+        matches = timeline.get(hashlib.sha256(screen_movie_samples(path)).digest(), [])
+        observations.append(dict(screenshot=path.name, reference_frames=matches))
+        # Identical scenes may occur several times, including before playback started.
+        if matches and matches[0] > first_frame:
+            report['advanced'] = True
+            break
+    (session.out / 'movie-advance.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+    if not report['advanced']:
+        raise ValueError('No later reference picture was observed on the movie panel')
+
+
 def inspect_avc_input(session, reference, *, check_output=False, check_ready=False, check_batch=False,
-                      check_scale=False, check_screen=False, check_clock=False, check_fill=False, check_audio=None):
+                      check_scale=False, check_screen=False, check_clock=False, check_fill=False,
+                      check_audio=None, check_advance=False):
     if check_fill:
         check_movie_buffer_fill(session)
     log = session.out / 'devices.log'
@@ -482,6 +517,8 @@ def inspect_avc_input(session, reference, *, check_output=False, check_ready=Fal
                 (session.out / 'movie-clock.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
                 if check_audio:
                     inspect_movie_audio_input(session, reference, offset, check_audio)
+            if check_advance:
+                inspect_movie_advance(session, reference, scale['frame'])
     if check_ready:
         verify_picture_events(frames, notifications, next_event)
         (session.out / 'avc-ready.json').write_text(json.dumps(notifications, indent=2), encoding='utf-8')
