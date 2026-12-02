@@ -14,11 +14,11 @@ class LiveMovieIndexTests(unittest.TestCase):
                                        UC_ARM_REG_PC, UC_ARM_REG_SP)
 
         site, resume = 0x10541fb4, 0x10541fcc
-        worker, getter, state, context, stack = 0x21000000, 0x21001000, 0x22000000, 0x22001000, 0x22002080
+        worker, getter, state, stack = 0x21000000, 0x21001000, 0x22000000, 0x22002080
         player_movie = 0x104e68a2
         cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
         for start, size in ((site & ~4095, 4096), (player_movie & ~4095, 4096),
-                            (worker, 8192), (state, 12288), (0xc1810000, 4096)):
+                            (worker, 8192), (state, 12288), (0xc2902000, 4096)):
             cpu.mem_map(start, size)
         def write(address, value):
             cpu.mem_write(address, struct.pack('<I', value))
@@ -38,8 +38,7 @@ class LiveMovieIndexTests(unittest.TestCase):
         for address in values:
             cpu.mem_write(address, bytes.fromhex('7047'))
             cpu.hook_add(UC_HOOK_CODE, read_property, begin=address, end=address)
-        write(0xc1810eb8, context)
-        write(context + 0x938, 46)
+        write(0xc290255c, 46)
         fields = {live_capture.worker.ARM: 3, live_capture.EDIT_MOVIE: movie,
                   live_capture.EDIT_CHANGE: 4, live_capture.HISTORY_CHANGE: 4,
                   live_capture.CARD_EPOCH: 8, live_capture.EDIT_MOUNT: 8}
@@ -69,5 +68,5 @@ class LiveMovieIndexTests(unittest.TestCase):
             values[address] = 0
             self.assertEqual(request(46), 47)
             values[address] = saved
-        write(context + 0x938, 47)
+        write(0xc290255c, 47)
         self.assertEqual(request(46), 47)

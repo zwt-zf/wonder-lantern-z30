@@ -7,17 +7,14 @@ def install(plan, functions, cap):
     order = plan.alloc(bytes(208))
     # C 1.20 maps each complete group of three to 2, 3, 1. A final group
     # containing only its first picture must request that picture itself.
-    # The file reader owns the open context and reads its count at +0x938.
+    # The stock playback getter at 0x104e6af4 reads this cached frame count.
     # Only consult editor state on this boundary. Other reads take the original path.
     code = f'''
         mls r1,r1,r3,r0
         cmp r1,#1
         bne normal
-        {constant('r12', 0xc1810eb8)}
+        {constant('r12', 0xc290255c)}
         ldr.w r12,[r12]
-        cmp r12,#0
-        beq normal
-        ldr.w r12,[r12,#0x938]
         cmp r0,r12
         bne normal
         push {{r0-r4,lr}}
