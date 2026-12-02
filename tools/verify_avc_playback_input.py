@@ -433,7 +433,17 @@ def inspect_movie_advance(session, reference, first_frame):
 
 def inspect_avc_input(session, reference, *, check_output=False, check_ready=False, check_batch=False,
                       check_scale=False, check_screen=False, check_clock=False, check_fill=False,
-                      check_audio=None, check_advance=False):
+                      check_audio=None, check_advance=False, check_codec_boot=False):
+    if check_codec_boot:
+        signature = session.remote.memory(0x80180000, 4)
+        flags = int.from_bytes(session.remote.memory(0xc18091ec, 4), 'little')
+        event = b'Z30_MOVIE_CODEC boot local=04294000 bytes=16384 mailbox=80180000'
+        with (session.out / 'devices.log').open('rb') as log:
+            started = any(line.rstrip() == event for line in log)
+        if not started or signature != b'SSSS' or flags & 0x80000007 != 0x80000007:
+            raise ValueError(f'Firmware did not accept audio processor startup: {signature.hex()}, {flags:#x}')
+        report = dict(signature=signature.hex(), firmware_flags=hex(flags), local_program_bytes=16384)
+        (session.out / 'movie-codec-boot.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
     if check_fill:
         check_movie_buffer_fill(session)
     log = session.out / 'devices.log'

@@ -1233,6 +1233,8 @@ def main(argv=None):
                    help='Verify that native timer notifications release the movie player startup wait')
     p.add_argument('--check-movie-advance', action='store_true',
                    help='Require a visible later frame from the reference short film after the startup frame')
+    p.add_argument('--check-movie-codec-boot', action='store_true',
+                   help='Model the audio processor boot response and verify that C1.20 accepted it')
     p.add_argument('--check-movie-buffer-fill', action='store_true',
                    help='Check a native fixed-source buffer fill and its bounds before the playback clock test')
     p.add_argument('--check-movie-audio-input', nargs='?', const=3, type=int, choices=(2, 3),
@@ -1294,7 +1296,7 @@ def main(argv=None):
     editor_from_preview = a.photo_editor and a.open_playback_retouch
     if a.check_movie_advance:
         a.check_movie_screen = a.check_movie_clock = True
-    if a.check_movie_buffer_fill or a.check_movie_audio_input:
+    if a.check_movie_buffer_fill or a.check_movie_audio_input or a.check_movie_codec_boot:
         a.check_movie_clock = True
     if a.check_movie_screen or a.check_movie_clock:
         a.check_movie_scale = True
@@ -1375,6 +1377,8 @@ def main(argv=None):
             device_options['Z30_AVC_COMMAND_TEST'] = '1'
         if a.check_movie_clock:
             device_options['Z30_MOVIE_CLOCK_TEST'] = '1'
+        if a.check_movie_codec_boot:
+            device_options['Z30_MOVIE_CODEC_TEST'] = '1'
     if a.assisted_capture_start:
         # The no-lens sensor peer and timing inputs from the emulator's capture_start.py.
         device_options = {name: '1' for name in (
@@ -1470,7 +1474,8 @@ def main(argv=None):
                                   check_ready=a.check_avc_ready, check_batch=a.check_avc_batch,
                                   check_scale=a.check_movie_scale, check_screen=a.check_movie_screen,
                                   check_clock=a.check_movie_clock, check_fill=a.check_movie_buffer_fill,
-                                  check_audio=a.check_movie_audio_input, check_advance=a.check_movie_advance)
+                                  check_audio=a.check_movie_audio_input, check_advance=a.check_movie_advance,
+                                  check_codec_boot=a.check_movie_codec_boot)
             return
         if a.publication_reference:
             from qemu_live_card import verify_publication,verify_menu_change
@@ -1681,7 +1686,8 @@ def main(argv=None):
                                           check_ready=a.check_avc_ready, check_batch=a.check_avc_batch,
                                           check_scale=a.check_movie_scale, check_screen=a.check_movie_screen,
                                           check_clock=a.check_movie_clock, check_fill=a.check_movie_buffer_fill,
-                                          check_audio=a.check_movie_audio_input, check_advance=a.check_movie_advance)
+                                          check_audio=a.check_movie_audio_input, check_advance=a.check_movie_advance,
+                                          check_codec_boot=a.check_movie_codec_boot)
                     if a.start_editor_movie:
                         s.input(0x103ce96e, [0x25b])
                         s.run_for(0.35)

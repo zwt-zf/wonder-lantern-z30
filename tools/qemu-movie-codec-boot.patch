@@ -1,0 +1,81 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -141,6 +141,8 @@
+     uint32_t channel_config[12][2][0x44 / 4];
+     QEMUTimer *channel_timer;
+     bool movie_clock_test;
++    bool movie_codec_test;
++    unsigned movie_codec_boot_stage;
+     unsigned channel_tick_ns[12];
+     uint32_t channel_enable, channel_irq_mask, channel_pending[12];
+     uint32_t channel_counter[12], channel_repetitions[12];
+@@ -3188,6 +3190,53 @@
+     z30_unknown_access(s, addr, size, write, *value);
+     return true;
+ }
++
++/* C1.20 copies the program to the 16 KiB local store before releasing reset.
++ * Only the identified audio program supports this startup mailbox protocol. */
++static bool z30_codec_memory_equal(uint32_t first, uint32_t second, unsigned length)
++{
++    uint8_t left[256], right[256];
++    while (length) {
++        unsigned n = MIN(length, sizeof(left));
++        cpu_physical_memory_read(first, left, n);
++        cpu_physical_memory_read(second, right, n);
++        if (memcmp(left, right, n)) {
++            return false;
++        }
++        first += n;
++        second += n;
++        length -= n;
++    }
++    return true;
++}
++
++static void z30_movie_codec_boot(Z30LabState *s, hwaddr addr, unsigned size, uint64_t value)
++{
++    if (!s->movie_codec_test || size != 4) {
++        return;
++    }
++    if (addr == 0x2c040000) {
++        s->movie_codec_boot_stage = value == 0 ? 1 : 0;
++    } else if (addr == 0x2c040004) {
++        s->movie_codec_boot_stage = s->movie_codec_boot_stage == 1 && value == 1 ? 2 : 0;
++    } else if (addr == 0x2c040008 && value == 1) {
++        s->movie_codec_boot_stage = s->movie_codec_boot_stage == 2 ? 3 : 0;
++    } else if (addr == 0x2c040014) {
++        s->movie_codec_boot_stage = s->movie_codec_boot_stage == 3 && value == 0 ? 4 : 0;
++    } else if (addr == 0x2c040008) {
++        bool released = s->movie_codec_boot_stage == 4 && value == 0;
++        s->movie_codec_boot_stage = 0;
++        if (released &&
++            z30_codec_memory_equal(0x04294000, 0x80100000, 0x4000) &&
++            z30_codec_memory_equal(0x04294000, 0x11eca8b0, 0x3ad0) &&
++            z30_codec_memory_equal(0x801db980, 0x11f81b30, 16)) {
++            uint32_t ready = cpu_to_le32(0x53535353);
++            cpu_physical_memory_write(0x80180000, &ready, sizeof(ready));
++            fprintf(stderr, "Z30_MOVIE_CODEC boot local=04294000 bytes=16384 mailbox=80180000\n");
++        }
++    }
++}
++
+ 
+ /* Recovery-only configuration latches. No completed transfer is inferred from
+  * these writes. Each entry must have an original-code address/bit reference. */
+@@ -4029,6 +4078,7 @@
+     if (z30_panel_access(s, addr, size, true, &value)) { return; }
+     if (z30_serial_config_access(s, addr, size, true, &value)) { return; }
+     if (z30_engine_access(s, addr, size, true, &value)) { return; }
++    z30_movie_codec_boot(s, addr, size, value);
+     if (z30_recovery_config_access(s, addr, size, true, &value)) { return; }
+     if (s->recovery_profile && size == 4) {
+         if (addr == 0x04251000 && !(value & ~UINT64_C(0x11100000))) {
+@@ -4149,6 +4199,7 @@
+     s->platform_profile = platform_profile;
+     s->driver_fifo_depth = driver_fifo_depth;
+     s->recovery_profile = recovery_profile;
++    s->movie_codec_test = g_strcmp0(getenv("Z30_MOVIE_CODEC_TEST"), "1") == 0;
+     s->movie_clock_test = g_strcmp0(getenv("Z30_MOVIE_CLOCK_TEST"), "1") == 0;
+     s->graphics_profile = !strcmp(MACHINE_GET_CLASS(machine)->name, "nikon-z30-display");
+     if (s->graphics_profile) {

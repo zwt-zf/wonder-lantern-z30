@@ -15,6 +15,12 @@
 
 当前整机验收重点是让短片在模拟屏幕上连续出画，然后用机身方向键暂停、选中目标帧，保存并返回新封面。阶段性提交推送到远程的 `codex/live-photo` 分支。
 
+### 原厂音频处理器启动
+
+冷启动时原厂把音频程序复制到处理器本地内存，随后释放复位并等待共享地址 `0x80180000` 出现 `0x53535353`。原有模型一直读回零。100 次轮询后，固件将 `0xc18091ec` 从 `0x80000000` 清零。播放任务两次申请音频处理器都返回 1，AAC 服务进入状态 5，随后按每包 4096 字节填零并回调播放器。可在 `build/research/v40-player-input/codec-ready-history/`、`codec-open-status/` 和 `native-aac-commands/` 查看状态写入、分支和原始请求。音频数据能从卡送入内存，但这两次未进入 AAC 解码。
+
+在 `tools/qemu-movie-buffer-fill.patch` 后应用 `tools/qemu-movie-codec-boot.patch`，用 `--check-movie-codec-boot` 启用并验收。模型在收到原厂复位操作，并核对 16 KiB 程序装载、C 1.20 音频程序和配套数据结束标记后，才把启动签名写入共享内存。模拟实况和尼康实拍对照均读到签名及固件自己设置的 `0x80000007`；两次都通过首批视频与播放时钟检查。报告分别在 `boot-audio-take/movie-codec-boot.json` 和 `codec-ready-stock/codec-setup.json`。在 `codec-request-writes/aac-service.json` 中，音频设备申请已返回 0，原厂开始向处理器提交 9 个字的初始化请求。此项只验收启动，仍需要验证请求送达、音频解码和画面继续播放。
+
 ### 首帧之后的音视频对照
 
 用同一份 46 帧模拟实况样片做两次冷启动回放。对照副本只将音轨的 `trak` 标记为 `free`，保持视频数据、预览、文件大小和媒体偏移不变。保留音轨时，固件完成第二轮解码器配置后先向音频缓冲区送入数据。停用音轨后，固件向视频解码器再次提交压缩数据，解码器第二次写入了原先的画面缓冲区。对照副本在延时截图中仍只显示第 1 帧。证据目录为 `build/research/v40-player-input/longer-play/`、`captured-two-rounds/` 和 `video-control-frames/`。此副本仅用于定位回放问题。
