@@ -2,7 +2,7 @@
 import struct
 
 from ..assembly import assemble, constant, invoke
-from . import live_history
+from . import live_history, live_movie_index
 from .menu import text as ui_text
 from .menu.framework import seed_record
 
@@ -209,6 +209,8 @@ def install(plan, functions, label, identifier, red_button=False):
               'Add Live cover selection to photo preview Retouch')
     seed_record(plan, PAGE, init, 'Prepare playback Live cover label')
     finished = dict(saved_cover_action=install_saved_cover_return(plan, functions)) if red_button else {}
+    if red_button:
+        finished['final_picture_order'] = hex(live_movie_index.install(plan, functions, cap))
     return dict(**finished, page=hex(PAGE), row=count, action=hex(action), selected_property=hex(SELECTED_FILE),
                 edit_movie_offset=cap.EDIT_MOVIE, edit_preference_offset=cap.EDIT_PREF,
                 history_entry_size=live_history.ENTRY_SIZE,
