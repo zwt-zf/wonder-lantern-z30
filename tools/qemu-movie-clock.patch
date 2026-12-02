@@ -1,0 +1,81 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -140,6 +140,8 @@
+     uint32_t channel_preset_latch, channel_preset[12];
+     uint32_t channel_config[12][2][0x44 / 4];
+     QEMUTimer *channel_timer;
++    bool movie_clock_test;
++    unsigned channel_tick_ns[12];
+     uint32_t channel_enable, channel_irq_mask, channel_pending[12];
+     uint32_t channel_counter[12], channel_repetitions[12];
+     int64_t channel_epoch[12], channel_deadline[12];
+@@ -1057,10 +1059,23 @@
+     else { timer_mod(s->channel_timer, next); }
+ }
+
++static unsigned z30_channel_tick_ns(Z30LabState *s, unsigned ch)
++{
++    if (s->channel_config[ch][1][1] == 0x31) {
++        return 1000;
++    }
++    /* C 1.20 configures channel 10 with 1,668,333 ticks at 29.97 fps.
++     * Other channel/clock combinations keep their existing behaviour. */
++    if (s->movie_clock_test && ch == 10 && s->channel_config[ch][1][1] == 0) {
++        return 20;
++    }
++    return 0;
++}
++
+ static uint32_t z30_channel_count(Z30LabState *s, unsigned ch, int64_t now)
+ {
+     return s->channel_counter[ch] + (s->channel_clocked[ch] ?
+-            (now - s->channel_epoch[ch]) / 1000 : 0);
++            (now - s->channel_epoch[ch]) / s->channel_tick_ns[ch] : 0);
+ }
+
+ static void z30_channel_expire(void *opaque)
+@@ -1071,7 +1086,7 @@
+         if (!s->channel_clocked[ch] || s->channel_deadline[ch] > now) { continue; }
+         s->channel_counter[ch] = 0;
+         s->channel_epoch[ch] = s->channel_deadline[ch];
+-        s->channel_deadline[ch] += ((uint64_t)s->channel_config[ch][1][2] + 1) * 1000;
++        s->channel_deadline[ch] += ((uint64_t)s->channel_config[ch][1][2] + 1) * s->channel_tick_ns[ch];
+         s->channel_pending[ch] |= 1;
+         /* 1010e8f6 selects a finite run, 1010eb62/1005b578 program
+          * +38 enable and +3c repetition limit. In particular the native
+@@ -1111,7 +1126,7 @@
+                 /* Reject the entire transaction before changing any channel. */
+                 for (unsigned ch = 0; ch < 12; ch++) {
+                     if ((changed & *value & (1U << ch)) &&
+-                        s->channel_config[ch][1][1] == 0x31 &&
++                        z30_channel_tick_ns(s, ch) &&
+                         z30_channel_count(s, ch, now) > s->channel_config[ch][1][2]) {
+                         return false;
+                     }
+@@ -1120,13 +1135,14 @@
+                     if (!(changed & (1U << ch))) { continue; }
+                     s->channel_counter[ch] = z30_channel_count(s, ch, now);
+                     s->channel_clocked[ch] = false;
+-                    if ((*value & (1U << ch)) && s->channel_config[ch][1][1] == 0x31) {
++                    if ((*value & (1U << ch)) && z30_channel_tick_ns(s, ch)) {
+                         uint32_t terminal = s->channel_config[ch][1][2];
++                        s->channel_tick_ns[ch] = z30_channel_tick_ns(s, ch);
+                         s->channel_epoch[ch] = now;
+-                        s->channel_deadline[ch] = now + ((uint64_t)terminal - s->channel_counter[ch] + 1) * 1000;
++                        s->channel_deadline[ch] = now + ((uint64_t)terminal - s->channel_counter[ch] + 1) * s->channel_tick_ns[ch];
+                         s->channel_clocked[ch] = true;
+-                        fprintf(stderr, "Z30_COUNTER_START channel=%u initial=0x%x terminal=0x%x tick_ns=1000 hypothesis=1\n",
+-                                ch, s->channel_counter[ch], terminal);
++                        fprintf(stderr, "Z30_COUNTER_START channel=%u initial=0x%x terminal=0x%x tick_ns=%u hypothesis=1\n",
++                                ch, s->channel_counter[ch], terminal, s->channel_tick_ns[ch]);
+                     }
+                 }
+                 z30_channel_schedule(s);
+@@ -4122,6 +4138,7 @@
+     s->platform_profile = platform_profile;
+     s->driver_fifo_depth = driver_fifo_depth;
+     s->recovery_profile = recovery_profile;
++    s->movie_clock_test = g_strcmp0(getenv("Z30_MOVIE_CLOCK_TEST"), "1") == 0;
+     s->graphics_profile = !strcmp(MACHINE_GET_CLASS(machine)->name, "nikon-z30-display");
+     if (s->graphics_profile) {
+         s->exmcu_test_device = g_strcmp0(getenv("Z30_EXMCU_TEST_DEVICE"), "1") == 0;

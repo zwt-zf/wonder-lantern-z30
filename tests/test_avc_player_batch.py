@@ -1,10 +1,20 @@
 import struct
 import unittest
 
-from tools.verify_avc_playback_input import PlayerBatch, movie_lcd_samples, scaled_plane
+from tools.verify_avc_playback_input import MOVIE_CLOCK_POINTS, PlayerBatch, movie_clock_report, movie_lcd_samples, scaled_plane
 
 
 class PlayerBatchTests(unittest.TestCase):
+    def test_movie_clock_requires_the_original_notification_before_the_player_resumes(self):
+        notify, complete, resume = MOVIE_CLOCK_POINTS
+        tick = (notify, 0x43040403)
+        report = movie_clock_report([tick, tick, (complete, 1), (resume, 0)])
+        self.assertEqual(report['notifications'], 2)
+        for events in ([(notify, 0), (complete, 1), (resume, 0)],
+                       [(complete, 1), tick, (resume, 0)], [tick, (complete, 1)]):
+            with self.assertRaises(ValueError):
+                movie_clock_report(events)
+
     def test_lcd_samples_use_video_rows_and_interleaved_chroma(self):
         y_size = 720 * 400
         frame = bytearray([16]) * y_size + bytearray([128]) * (y_size // 2)

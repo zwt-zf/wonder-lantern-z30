@@ -274,15 +274,39 @@ def inspect_movie_lcd(session, log_offset, scale, pixels):
     raise ValueError('The composited LCD did not show the verified movie frame')
 
 
+MOVIE_CLOCK_POINTS = (0x105020d2, 0x10502034, 0x103e6862)
+
+
+def movie_clock_report(events):
+    notify, complete, resume = MOVIE_CLOCK_POINTS
+    ticks = 0
+    released = False
+    for pc, value in events:
+        if pc == notify and value == 0x43040403:
+            ticks += 1
+        elif pc == complete and ticks:
+            released = True
+        elif pc == resume and released:
+            return dict(notifications=ticks, event='0x43040403', queue_completed=True,
+                        player_resumed_at=hex(pc))
+    raise ValueError('Missing stock clock notification, queue completion or player return')
+
+
 def inspect_avc_input(session, reference, *, check_output=False, check_ready=False, check_batch=False,
-                      check_scale=False, check_screen=False):
+                      check_scale=False, check_screen=False, check_clock=False):
     log = session.out / 'devices.log'
     offset = log.stat().st_size
     notifications = []
     batch = PlayerBatch()
+    clock_points = MOVIE_CLOCK_POINTS if check_clock else ()
+    clock_events = []
 
     def picture_event(remote, registers):
-        if int(registers['r15'], 16) != 0x1055ec20:
+        pc = int(registers['r15'], 16)
+        if pc in clock_points:
+            clock_events.append((pc, int(registers['r0'], 16)))
+            return {}
+        if pc != 0x1055ec20:
             batch.observe(remote, registers)
             return {}
         event = int(registers['r1'], 16)
@@ -297,6 +321,7 @@ def inspect_avc_input(session, reference, *, check_output=False, check_ready=Fal
         session.run_to(0x1055ec28, seconds=5)
 
     points = ((0x1055ec20,) if check_ready else ()) + ((batch.store, batch.stored, batch.finished) if check_batch else ())
+    points += clock_points
     observation = dict(observe=points, capture=picture_event) if points else {}
 
     def next_batch():
@@ -346,6 +371,12 @@ def inspect_avc_input(session, reference, *, check_output=False, check_ready=Fal
                             scale, pixels = inspect_movie_scale(session, reference, offset, result)
                             if check_screen:
                                 inspect_movie_lcd(session, offset, scale, pixels)
+                            if check_clock:
+                                if not any(pc == clock_points[-1] for pc, _ in clock_events):
+                                    session.run_to(clock_points[-1], seconds=20, observe=clock_points[:-1], capture=picture_event)
+                                    picture_event(session.remote, session.remote.registers())
+                                report = movie_clock_report(clock_events)
+                                (session.out / 'movie-clock.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
                     if check_ready:
                         verify_picture_events(frames, notifications, next_event)
                         (session.out / 'avc-ready.json').write_text(json.dumps(notifications, indent=2), encoding='utf-8')
