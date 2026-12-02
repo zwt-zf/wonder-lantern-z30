@@ -2,7 +2,7 @@
 import struct
 
 from ..assembly import assemble, constant, invoke
-from . import live_history, ui_text
+from . import live_history, live_movie_index, ui_text
 
 PAGE = 0xC183FCD4
 PLAYBACK_FALLBACK = 0xC183FBF8  # C 1.20 display request rejected, page (3, 44)
@@ -136,7 +136,8 @@ def install(plan, functions, label, identifier, red_button=False):
               'Add Live cover selection to photo preview Retouch')
     plan.edit(page[4], struct.pack('<I', init|1), 'Prepare playback Live cover label',
               struct.pack('<I', original_init))
-    return dict(page=hex(PAGE), row=count, action=hex(action), selected_property=hex(SELECTED_FILE),
+    boundary = dict(final_picture_order=hex(live_movie_index.install(plan, functions, cap))) if red_button else {}
+    return dict(**boundary, page=hex(PAGE), row=count, action=hex(action), selected_property=hex(SELECTED_FILE),
                 edit_movie_offset=cap.EDIT_MOVIE, edit_preference_offset=cap.EDIT_PREF,
                 history_entry_size=live_history.ENTRY_SIZE,
                 fallback_page=hex(PLAYBACK_FALLBACK), busy_callback_slot=hex(PLAYER_BUSY_CALLBACK),
