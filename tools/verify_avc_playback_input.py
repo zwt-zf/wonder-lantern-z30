@@ -213,8 +213,9 @@ def inspect_movie_scale(session, reference, log_offset, frames):
                 session.run_for(0.5)
         else:
             raise ValueError('The player did not submit a scaled video picture')
-    source, chroma, luma_out, chroma_out = (int(x, 16) for x in writes[-1][:4])
-    strides = [int(x) for x in writes[-1][4:]]
+    # Inspect the startup picture even when playback has already scaled a later batch.
+    source, chroma, luma_out, chroma_out = (int(x, 16) for x in writes[0][:4])
+    strides = [int(x) for x in writes[0][4:]]
     frame = next((f for f in frames if int(f['address'], 16) == source), None)
     if frame is None or chroma != source + 1920 * 1088 or not all(720 <= s <= 8192 for s in strides):
         raise ValueError('Scaler input does not match a verified player picture or output stride')
@@ -431,9 +432,42 @@ def inspect_movie_advance(session, reference, first_frame):
         raise ValueError('No later reference picture was observed on the movie panel')
 
 
+def verify_movie_audio_groups(session, reference, groups):
+    """Compare the PCM in Nikon's completed group buffers with raw AAC decoded from the card."""
+    from array import array
+    import av
+
+    report = []
+    with av.open(str(reference)) as movie:
+        stream, = movie.streams.audio
+        if stream.codec_context.name != 'aac' or stream.rate != 48000 or len(stream.layout.channels) not in (1, 2):
+            raise ValueError('Expected a 48 kHz mono or stereo AAC reference')
+        decoder = av.CodecContext.create('aac', 'r')
+        decoder.extradata = stream.codec_context.extradata
+        packets = (p for p in movie.demux(stream) if p.size and p.pts is not None and p.pts >= 0)
+        for address, pcm in groups:
+            expected = bytearray()
+            for _ in range(len(pcm) // 4096):
+                packet = next(packets, None)
+                if packet is None:
+                    raise ValueError('The player returned more audio than the original movie')
+                frame, = decoder.decode(av.Packet(bytes(packet)))
+                if frame.format.name != 'fltp' or frame.samples != 1024 or frame.layout != stream.layout:
+                    raise ValueError('Unexpected decoded AAC frame format')
+                planes = [array('f', bytes(p)[:4096]) for p in frame.planes]
+                samples = [max(-32768, min(32767, round(value * 32768)))
+                           for pair in zip(planes[0], planes[-1]) for value in pair]
+                expected.extend(struct.pack('<2048h', *samples))
+            if pcm != expected:
+                raise ValueError(f'Native audio group {len(report) + 1} differs from decoded card samples')
+            report.append(dict(address=hex(address), samples_per_channel=len(pcm) // 4,
+                               sha256=hashlib.sha256(pcm).hexdigest()))
+    (session.out / 'movie-audio-output.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+
+
 def inspect_avc_input(session, reference, *, check_output=False, check_ready=False, check_batch=False,
                       check_scale=False, check_screen=False, check_clock=False, check_fill=False,
-                      check_audio=None, check_advance=False, check_codec_boot=False):
+                      check_audio=None, check_advance=False, check_codec_boot=False, check_pcm=False):
     if check_codec_boot:
         signature = session.remote.memory(0x80180000, 4)
         flags = int.from_bytes(session.remote.memory(0xc18091ec, 4), 'little')
@@ -453,10 +487,19 @@ def inspect_avc_input(session, reference, *, check_output=False, check_ready=Fal
     frames = None
     clock_points = MOVIE_CLOCK_POINTS if check_clock else ()
     clock_events = []
+    pcm_groups = []
+    pcm_done = 0x104aab9c
 
     def picture_event(remote, registers):
         nonlocal frames
         pc = int(registers['r15'], 16)
+        if check_pcm and pc == pcm_done:
+            if len(pcm_groups) < 2:
+                address, size = (int(registers[r], 16) for r in ('r1', 'r2'))
+                if not 0 < size <= 24 * 4096 or size % 4096:
+                    raise ValueError(f'Unexpected size for a completed audio group: {size}')
+                pcm_groups.append((address, remote.memory(address, size)))
+            return {}
         if pc in clock_points:
             clock_events.append((pc, int(registers['r0'], 16)))
             return {}
@@ -480,6 +523,8 @@ def inspect_avc_input(session, reference, *, check_output=False, check_ready=Fal
 
     points = ((0x1055ec20,) if check_ready else ()) + ((batch.store, batch.stored, batch.finished) if check_batch else ())
     points += clock_points
+    if check_pcm:
+        points += (pcm_done,)
     observation = dict(observe=points, capture=picture_event) if points else {}
 
     def next_batch():
@@ -529,6 +574,11 @@ def inspect_avc_input(session, reference, *, check_output=False, check_ready=Fal
                     inspect_movie_audio_input(session, reference, offset, check_audio)
             if check_advance:
                 inspect_movie_advance(session, reference, scale['frame'])
+            if check_pcm:
+                while len(pcm_groups) < 2:
+                    session.run_to(pcm_done, seconds=30)
+                    picture_event(session.remote, session.remote.registers())
+                verify_movie_audio_groups(session, reference, pcm_groups)
     if check_ready:
         verify_picture_events(frames, notifications, next_event)
         (session.out / 'avc-ready.json').write_text(json.dumps(notifications, indent=2), encoding='utf-8')
