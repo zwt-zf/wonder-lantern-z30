@@ -277,6 +277,31 @@ def inspect_movie_lcd(session, log_offset, scale, pixels):
 MOVIE_CLOCK_POINTS = (0x105020d2, 0x10502034, 0x103e6862)
 
 
+def check_movie_buffer_fill(session):
+    """Exercise the native byte-fill API on its own allocation before starting playback."""
+    length, guard = 0x1005, 64
+    capacity = length + 2 * guard
+    result = session.input(0x10211f4c, [capacity, 0])
+    ptr = int(result['registers']['r0'], 16)
+    if not 0xc0000000 <= ptr <= 0xffffffff - capacity:
+        raise ValueError('Could not allocate the native buffer-fill fixture')
+    try:
+        session.input(0x1021b290, [ptr, capacity, 0x3c])
+        with (session.out / 'devices.log').open('rb') as events:
+            events.seek(0, 2)
+            session.input(0x10483e7a, [ptr + guard, 0xa5, length])
+            expected = f'dst={ptr + guard:08x} len={length:x} pattern=a5a5a5a5a5a5a5a5'.encode()
+            if not any(line.startswith(b'Z30_COPY_PATTERN ') and expected in line for line in events):
+                raise ValueError('Native buffer fill did not use the expected DMA transfer')
+        edge = bytes([0x3c]) * guard
+        if session.remote.memory(ptr, capacity) != edge + bytes([0xa5]) * length + edge:
+            raise ValueError('Buffer fill changed guard bytes or omitted part of the destination')
+    finally:
+        session.input(0x10211f5e, [ptr])
+    report = dict(length=length, pattern=0xa5, guard_bytes=2 * guard)
+    (session.out / 'movie-buffer-fill.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+
+
 def movie_clock_report(events):
     notify, complete, resume = MOVIE_CLOCK_POINTS
     ticks = 0
@@ -293,7 +318,9 @@ def movie_clock_report(events):
 
 
 def inspect_avc_input(session, reference, *, check_output=False, check_ready=False, check_batch=False,
-                      check_scale=False, check_screen=False, check_clock=False):
+                      check_scale=False, check_screen=False, check_clock=False, check_fill=False):
+    if check_fill:
+        check_movie_buffer_fill(session)
     log = session.out / 'devices.log'
     offset = log.stat().st_size
     notifications = []

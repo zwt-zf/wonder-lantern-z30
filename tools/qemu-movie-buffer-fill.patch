@@ -1,0 +1,35 @@
+--- a/hw/arm/nikon-z30-display.c
++++ b/hw/arm/nikon-z30-display.c
+@@ -2510,8 +2510,18 @@
+         /* Missing first 128 KiB is explicitly erased input, just like the
+          * absent persistent flash; present payload bytes are copied exactly. */
+         unsigned prefix = src >= 0x10000000 && src < 0x10020000 ? MIN(len, 0x10020000 - src) : 0;
+-        memset(buf, 0xff, prefix);
+-        if (prefix < len) { cpu_physical_memory_read(src + prefix, buf + prefix, len - prefix); }
++        if (r[3] == 0x30f04) {
++            uint8_t pattern[8];
++            cpu_physical_memory_read(src, pattern, sizeof(pattern));
++            for (unsigned pos = 0; pos < len; pos += sizeof(pattern)) {
++                memcpy(buf + pos, pattern, MIN(sizeof(pattern), len - pos));
++            }
++            fprintf(stderr, "Z30_COPY_PATTERN ch=%u src=%08x dst=%08x len=%x pattern=%016" PRIx64 "\n",
++                    ch, src, dst, len, ldq_le_p(pattern));
++        } else {
++            memset(buf, 0xff, prefix);
++            if (prefix < len) { cpu_physical_memory_read(src + prefix, buf + prefix, len - prefix); }
++        }
+         cpu_physical_memory_write(dst, buf, len);
+         g_free(buf);
+ #ifdef Z30_AVC_PIXELS
+@@ -2553,8 +2563,9 @@
+             uint64_t len = (uint64_t)r[0] + 1;
+             bool source_ok = (r[1] >= 0x10000000 && (uint64_t)r[1] + len <= 0x1207e03a) ||
+                              z30_copy_ram_range(r[1], len);
+-            if (r[3] != 0x30f00 || r[4] != 0x30f00 || r[5] != 0 ||
+-                !source_ok || !z30_copy_ram_range(r[2], len)) {
++            bool pattern = r[3] == 0x30f04 && r[1] == 0x04008fe0 + ch * 8;
++            if ((!pattern && (r[3] != 0x30f00 || !source_ok)) || r[4] != 0x30f00 ||
++                r[5] != 0 || !z30_copy_ram_range(r[2], len)) {
+                 fprintf(stderr, "Z30_COPY_REJECT ch=%u src=%08x dst=%08x len=%" PRIx64 " mode=%x/%x stride=%x command=%" PRIx64 "\n",
+                         ch, r[1], r[2], len, r[3], r[4], r[5], *value);
+                 return false;
