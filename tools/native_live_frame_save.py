@@ -397,6 +397,8 @@ def verify_history_records(stock,image,report):
         ('JPEG with same number',13,0,17,original.card_path[:-3]+'JPG','',False),
         ('new writable movie',5,1,17,original.card_path.lower().replace('\\','/'),'',True),
         ('new indexed movie',13,0,17,original.card_path,'',True),
+        ('buffered movie create',28,0,1,original.card_path,'',True),
+        ('failed buffered movie create',28,0,-1,original.card_path,'',False),
         ('renamed source',14,0,0,original.card_path,other.card_path,True),
         ('renamed destination',14,0,0,other.card_path,original.card_path,True),
         ('failed removal',15,0,-1,original.card_path,'',False),

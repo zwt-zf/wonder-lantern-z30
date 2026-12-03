@@ -316,4 +316,52 @@ def verify_auto_export(stock,image,report):
             raise ValueError(f'Incorrect automatic publication: {name}')
         if output and card.outputs[output].getvalue()[:-60] != jpeg+mp4:
             raise ValueError(f'Incorrect published content: {name}')
-    return list(cases)
+    return [*cases, *verify_buffered_cover(stock, image, report, movie, cover)]
+
+
+def verify_buffered_cover(stock, image, report, movie, cover):
+    """Replay the C1.20 buffered file service replies at the installed observer."""
+    from native_live_playback import PlaybackCard
+    from native_live_frame_save import FrameSave
+
+    card = PlaybackCard(stock, image, report, [(movie, io.BytesIO()), (cover, io.BytesIO())])
+    player = FrameSave(card.guest, report)
+    service = CoverCardService(card, report)
+    functions = report['features']['shutter_sound']['functions']
+    observer = int(functions['live_card_reply'], 16)
+    live = report['features']['live_capture_trial']
+    state = service.state
+    player.word(state + worker.READY, 1)
+    card.guest.u.mem_write(state + live['take_record_offset'], struct.pack('<3I', 2, movie.key, 0x100))
+    card.guest.u.mem_write(service.data, cover.card_path.encode() + b'\0')
+
+    def reply(op, *, requested=0, transferred=0, total=0, status=0):
+        request = bytearray(164)
+        request[156] = op
+        struct.pack_into('<I', request, 160, status & 0xffffffff)
+        struct.pack_into('<I', request, 16, service.data)
+        struct.pack_into('<IQ', request, 28, 1, total)
+        struct.pack_into('<II', request, 44, requested, service.data + 64)
+        player.word(service.data + 64, transferred)
+        card.guest.u.mem_write(service.request, bytes(request))
+        card.guest.call(observer, (service.request,))
+
+    cases = ('buffered JPEG', 'buffered size mismatch', 'buffered high size word', 'buffered short write',
+             'buffered failed close', 'buffered empty', 'ordinary write on buffered handle')
+    for case in cases:
+        player.save(movie.key, cover.key)
+        service.pending = 0
+        reply(28, status=1)
+        if case != 'buffered empty':
+            reply(9 if case == 'ordinary write on buffered handle' else 30, requested=7,
+                  transferred=3 if case == 'buffered short write' else 7)
+            reply(30, requested=4, transferred=4)
+        # An ordinary close with the same numeric handle cannot release this writer.
+        reply(6)
+        if service.pending:
+            raise ValueError(f'Buffered cover released before buffered close: {case}')
+        length = {'buffered empty': 0, 'buffered size mismatch': 10, 'buffered high size word': (1 << 32) + 11}
+        reply(29, total=length.get(case, 11), status=-1 if case == 'buffered failed close' else 0)
+        if bool(service.pending) != (case == 'buffered JPEG'):
+            raise ValueError(f'Incorrect buffered cover completion: {case}')
+    return cases
