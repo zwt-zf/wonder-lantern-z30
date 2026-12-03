@@ -50,7 +50,7 @@ def install(plan, f, latest, latest_mount, mount, selected, history):
     suffix = plan.alloc(b'.MP4')
     forget = f'''
         push {{r4-r10,lr}}; mov r5,r0; ldrb r0,[r5,#156];
-        cmp r0,#5; beq opened; cmp r0,#13; beq one; cmp r0,#15; beq removed;
+        cmp r0,#5; beq opened; cmp r0,#13; beq one; cmp r0,#28; beq one; cmp r0,#15; beq removed;
         cmp r0,#14; bne end; ldr r0,[r5,#160]; cmp r0,#0; bne end;
         ldr r0,[r5,#76]; bl path; ldr r0,[r5,#80]; b last;
         opened: ldr r0,[r5,#20]; tst r0,#3; beq end;

@@ -3,6 +3,7 @@ from ..assembly import assemble, constant, invoke, jump
 from . import live_huawei as h, live_movie_worker as w
 
 GEN, TAKE, PATH, OPEN_GEN, FD, WROTE, CLOSED, DONE, INIT = 0, 4, 8, 44, 48, 52, 56, 60, 64
+OPEN_KIND = 40  # first aligned word after the 30-byte DCF path
 COVER, TICKET, RUN_TICKET, WAIT_INDEX, WORK = 68, 72, 76, 80, 84
 CARD_REPLY = 0x102C87DC
 QUEUE = 0x10199CDC
@@ -44,14 +45,16 @@ def routines(f, auto, frame, take, epoch, take_epoch, workspace, init, *, store_
         add r0,r4,#{w.TASK}; movs r1,#2; {invoke(QUEUE)}
         done: pop {{r4,pc}};
     '''
-    # Single stock card-service task. Match folder and file numbers on a
-    # writable open, then retain the full name for the worker's index check.
+    # C1.20 uses ordinary opens (5/13), writes (9) and closes (6), or the
+    # buffered camera writer (28/30/29). The two handle spaces can overlap.
+    # Buffered close carries the final 64-bit length, including every segment.
     observe = f'''
         push {{r4-r8,lr}}; mov r4,r0; ldrb r7,[r4,#156];
-        cmp r7,#5; beq service; cmp r7,#13; beq service; cmp r7,#6; beq service; cmp r7,#9; bne done;
+        cmp r7,#5; beq service; cmp r7,#13; beq service; cmp r7,#6; beq service; cmp r7,#9; beq service;
+        sub r0,r7,#28; cmp r0,#2; bhi done;
         service: {call('live_state')} cmp r0,#0; beq done; mov r8,r0;
         addw r5,r8,#{auto}; ldr r6,[r5,#{GEN}]; cmp r6,#0; beq done; dmb ish;
-        cmp r7,#13; beq writable; cmp r7,#5; bne transfer;
+        cmp r7,#28; beq writable; cmp r7,#13; beq writable; cmp r7,#5; bne transfer;
         ldr r1,[r4,#20]; tst r1,#3; beq done; writable: ldr r0,[r4,#160]; cmp r0,#0; blt done;
         ldr r7,[r4,#16]; cmp r7,#0; beq done; mov r1,r7; movs r3,#29;
         length: ldrb r0,[r1],#1; cmp r0,#0; beq done; subs r3,#1; bne length;
@@ -69,17 +72,23 @@ def routines(f, auto, frame, take, epoch, take_epoch, workspace, init, *, store_
         ldr r1,[r5,#{OPEN_GEN}]; cmp r1,r6; beq ambiguous;
         add r1,r5,#{PATH}; movs r2,#30;
         copy_path: ldrb r3,[r7],#1; strb r3,[r1],#1; subs r2,#1; bne copy_path;
-        str r0,[r5,#{WROTE}]; ldr r0,[r4,#160]; str r0,[r5,#{FD}]; str r6,[r5,#{OPEN_GEN}]; b done;
+        str r0,[r5,#{WROTE}]; ldrb r1,[r4,#156]; str r1,[r5,#{OPEN_KIND}];
+        ldr r0,[r4,#160]; str r0,[r5,#{FD}]; str r6,[r5,#{OPEN_GEN}]; b done;
         ambiguous: mvn r0,#0; str r0,[r5,#{FD}]; b done;
         transfer: ldr r1,[r5,#{OPEN_GEN}]; cmp r1,r6; bne done;
         ldr r1,[r4,#28]; ldr r2,[r5,#{FD}]; cmp r1,r2; bne done; cmp r2,#0; blt done;
-        cmp r7,#6; beq close;
+        ldr r0,[r5,#{OPEN_KIND}]; cmp r0,#28; beq buffered;
+        cmp r7,#6; beq close; cmp r7,#9; bne done; b write;
+        buffered: cmp r7,#29; beq close; cmp r7,#30; bne done;
+        write:
         ldr r0,[r4,#160]; cmp r0,#0; bne broken; ldr r1,[r4,#48]; cmp r1,#0; beq broken;
         ldr r0,[r1]; ldr r1,[r4,#44]; cmp r0,r1; bne broken; cmp r0,#0; beq done;
-        ldr r1,[r5,#{WROTE}]; cmp r1,#2; beq done; movs r0,#1; b mark;
-        broken: movs r0,#2; mark: str r0,[r5,#{WROTE}]; b done;
+        ldr r1,[r5,#{WROTE}]; cmp r1,#0; blt done; adds r0,r1,r0; bcs broken; bmi broken; b mark;
+        broken: mvn r0,#0; mark: str r0,[r5,#{WROTE}]; b done;
         close: movs r1,#0; str r1,[r5,#{OPEN_GEN}]; ldr r1,[r4,#160]; cmp r1,#0; bne done;
-        ldr r1,[r5,#{WROTE}]; cmp r1,#1; bne done; dmb ish; str r6,[r5,#{CLOSED}];
+        ldr r1,[r5,#{WROTE}]; cmp r1,#0; ble done; cmp r7,#29; bne complete;
+        ldrd r2,r3,[r4,#32]; cmp r3,#0; bne done; cmp r2,r1; bne done;
+        complete: dmb ish; str r6,[r5,#{CLOSED}];
         mov r0,r8; {call('live_wake')}
         done: pop {{r4-r8,pc}};
         decimal: movs r0,#0;
